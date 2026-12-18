@@ -233,7 +233,7 @@ Deno.test({ name: 'automation engine', sanitizeResources: false, sanitizeOps: fa
 
     await t.step('one others may change, by its mode or its access list, is not run', async () => {
       await anna.execString(`automation-set shared --yaml ${quoted('nodes: {go: {type: button}}')} && chmod 664 /etc/automations/shared.yaml`);
-      await anna.execString(`automation-set listed --yaml ${quoted('nodes: {go: {type: button}}')} && share-set /etc/automations/listed.yaml -m u:bo:rw`);
+      await anna.execString(`automation-set listed --yaml ${quoted('nodes: {go: {type: button}}')} && access-set /etc/automations/listed.yaml -m u:bo:rw`);
       const list = await until(
         'held back',
         () => anna.execJson<AutomationSummary[]>('automations'),
