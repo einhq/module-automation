@@ -62,7 +62,7 @@ export const summaryOf = async (cmd: Command, file: AutomationFile, names = acco
     name: file.name,
     path: file.path,
     ...(file.module ? { module: file.module } : {}),
-    owner: file.module ? 'admin' : await names.nameOf(file.owner),
+    owner: file.module ? 'admin' : await names.shownAs(file.owner),
     ...(file.spec?.description ? { description: String(file.spec.description) } : {}),
     enabled: file.enabled,
     running: engine?.running ?? false,

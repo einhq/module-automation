@@ -48,6 +48,8 @@ export type SettingSpec = {
   label: string;
   required?: boolean;
   choices?: readonly string[];
+  /** What it takes is a node's whole path, as every `folder` is, so it follows a home that gets a new name. */
+  path?: boolean;
   help?: string;
 };
 
@@ -464,7 +466,7 @@ const kinds: KindSpec[] = [
     outputs: OUT,
     settings: [
       { name: 'event', type: 'event', label: 'Event', required: true, help: 'automation.porch.arrived: words separated by dots' },
-      { name: 'subject', type: 'value', label: 'About', help: 'The path of the node it is about; the value that came, unless set' },
+      { name: 'subject', type: 'value', path: true, label: 'About', help: 'The path of the node it is about; the value that came, unless set' },
     ],
   },
   {

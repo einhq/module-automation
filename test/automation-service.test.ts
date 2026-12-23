@@ -13,10 +13,10 @@
  */
 
 import { assert, assertEquals, assertStringIncludes } from '@std/assert';
-import { createTestContext, type ShellClient } from '@ein/testing';
+import { createTestContext, PATIENCE_MS, type ShellClient } from '@ein/testing';
 import type { AutomationCheck, AutomationDetail, AutomationRunStatus, AutomationSetAnswer, AutomationStatus, AutomationSummary } from '@automation/api';
 
-const until = async <T>(what: string, read: () => Promise<T>, check: (value: T) => boolean, timeoutMs = 10_000): Promise<T> => {
+const until = async <T>(what: string, read: () => Promise<T>, check: (value: T) => boolean, timeoutMs = PATIENCE_MS): Promise<T> => {
   const end = Date.now() + timeoutMs;
   let last: T | undefined;
   while (Date.now() < end) {
@@ -208,7 +208,7 @@ Deno.test({ name: 'automation engine', sanitizeResources: false, sanitizeOps: fa
       await anna.execString('automation-trigger timer go');
       await anna.execString(`automation-set timer --yaml ${quoted(TIMER(300))}`);
       await admin.execString('service restart automation-engine');
-      await until('timer.txt', () => admin.execString('cat /home/anna/timer.txt'), (text) => text.trim() === 'done', 15_000);
+      await until('timer.txt', () => admin.execString('cat /home/anna/timer.txt'), (text) => text.trim() === 'done');
     });
 
     await t.step('one whose owner may not read what it reads is held back, saying why, and runs once she may', async () => {
@@ -229,6 +229,22 @@ Deno.test({ name: 'automation engine', sanitizeResources: false, sanitizeOps: fa
       await admin.execString(`chmod ${mode.toString(8)} /dev/porch-button/input-0`);
       await anna.execString('automation-enable porch');
       await running('porch');
+    });
+
+    await t.step("a deleted account's is shown with the name it had, and never runs as an account that took the name", async () => {
+      await admin.execString(`printf '3999:\\n  username: anna\\n3998:\\n  username: elsewhere\\n' > /etc/former-users.yaml`);
+      for (const [name, uid] of [['left', 3999], ['gone', 3998]]) {
+        await admin.execString(`automation-set ${name} --yaml ${quoted('nodes: {go: {type: button}}')} && chown ${uid} /etc/automations/${name}.yaml`);
+      }
+      await admin.execString('automation-enable porch');
+      const list = await until(
+        'not run',
+        () => admin.execJson<AutomationSummary[]>('automations'),
+        (list) => ['left', 'gone'].every((name) => (list.find((each) => each.name === name)?.problems.length ?? 0) > 0),
+      );
+      const shown = (name: string) => list.find((each) => each.name === name)!;
+      assertEquals([shown('left').owner, shown('left').running, shown('gone').owner, shown('gone').running], ['anna', false, 'elsewhere', false]);
+      await admin.execString('rm /etc/automations/left.yaml /etc/automations/gone.yaml');
     });
 
     await t.step('one others may change, by its mode or its access list, is not run', async () => {

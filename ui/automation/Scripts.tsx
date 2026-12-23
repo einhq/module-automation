@@ -166,6 +166,7 @@ export function Scripts({ path, scripts, editable, picked, inset, onPick, onList
             onChange={(next) => next && onPick(next)}
             allowDeselect={false}
             searchable
+            nothingFoundMessage='No script by that name'
             leftSection={<TablerIcon name='script' size={16} />}
             style={{ flex: 1, minWidth: 0, maxWidth: 360 }}
           />

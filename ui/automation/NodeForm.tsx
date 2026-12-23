@@ -131,6 +131,7 @@ function EndpointPicker(
         label='Device'
         withAsterisk={required}
         searchable
+        nothingFoundMessage={list.length ? 'No device by that name' : 'No devices'}
         disabled={disabled || picking !== null}
         data={list.map((each) => ({ value: each.name, label: each.label === each.name ? each.name : `${each.label} (${each.name})` }))}
         value={picking ?? (device || null)}
@@ -359,6 +360,7 @@ function SettingField(
             data={picked && !scripts.includes(picked) ? [...scripts, picked] : scripts}
             value={picked || null}
             searchable
+            nothingFoundMessage={scripts.length ? 'No script by that name' : 'No scripts yet'}
             disabled={disabled}
             onChange={(next) => onChange(next ?? undefined)}
             style={{ flex: 1 }}
@@ -380,6 +382,8 @@ function SettingField(
           value={namesOf(value)}
           disabled={disabled}
           splitChars={[',', ' ']}
+          // Nothing is ever suggested, and an open list, though empty, would take Escape from what the box is in.
+          dropdownOpened={false}
           onChange={(next) => onChange(next.length ? next : undefined)}
         />
       );
@@ -421,6 +425,7 @@ function DevicePicker(
       label={label}
       withAsterisk={required}
       searchable
+      nothingFoundMessage={list.length ? 'No device by that name' : 'No devices'}
       disabled={disabled}
       data={list.map((each) => ({ value: each.name, label: each.label === each.name ? each.name : `${each.label} (${each.name})` }))}
       value={value || null}

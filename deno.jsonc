@@ -12,6 +12,7 @@
     "@automation/automations/examples": "./lib/automations/examples.ts",
     "@automation/groups": "./lib/groups.ts",
     "@automation/paths": "./lib/paths.ts",
+    "@automation/renamed": "./lib/renamed.ts",
     "@automation/state": "./lib/state.ts",
     "@ein/ui/components": "../../src/builtin/ui/src/client/components/mod.ts",
     "@ein/ui/hooks": "../../src/builtin/ui/src/client/hooks/mod.ts",

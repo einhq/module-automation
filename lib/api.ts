@@ -89,6 +89,14 @@ export type AutomationDetail = AutomationSummary & {
 /** `automation-set` and `automation-new`: whether it was written, and what is wrong with it. */
 export type AutomationSetAnswer = { name: string; path: string; written: boolean; created: boolean; problems: AutomationProblem[] };
 
+/** `renamed-automation`: what followed a renamed home, and what is its owner's own text and still names the old one. */
+export type AutomationsRenamed = {
+  /** The names of the automations whose folders were set to the home's new path. */
+  automations: string[];
+  /** Each node (a shell line, say) and script of an automation that still names the old home. */
+  left: { automation: string; owner: string; node?: string; script?: string }[];
+};
+
 /** `automation-status <name>`: what each node of a running automation last did. */
 export type AutomationRunStatus = { name: string; running: boolean; problems: AutomationProblem[]; nodes: Record<string, AutomationNodeStatus> };
 

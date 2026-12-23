@@ -1,0 +1,49 @@
+#!ts
+/**
+ * renamed-automation — a renamed account's or group's home in the automations that watch a folder in
+ * it; what core's user-rename and group-rename run. A shell line or a script that names the old home
+ * is its owner's own text: it is said on stderr, and not changed.
+ *
+ *   renamed-automation user peggy peggy.wren
+ */
+
+import type { CmdReturn, Command } from '@ein/client';
+import type { AutomationsRenamed } from '@automation/api';
+import { renameInAutomations } from '@automation/renamed';
+
+const renamedAutomation = async (cmd: Command): CmdReturn => {
+  const [kind, from, to] = cmd.args;
+  try {
+    if ((kind !== 'user' && kind !== 'group') || !from || !to) throw new Error('give user or group, the old name and the new one');
+    const renamed = await renameInAutomations(cmd, kind, from, to);
+    if (cmd.json) await cmd.writeJSON(renamed satisfies AutomationsRenamed);
+    else for (const name of renamed.automations) await cmd.writeLn(name);
+    for (const { automation, owner, node, script } of renamed.left) {
+      await cmd.writeError(
+        `the automation ${automation} of ${owner}: its ${node ? `node ${node}` : `script ${script}`} still names the old home of '${from}'; change it by hand\n`,
+      );
+    }
+    return 0;
+  } catch (error) {
+    await cmd.writeError(`renamed-automation: ${error instanceof Error ? error.message : error}\n`);
+    return 1;
+  }
+};
+
+renamedAutomation.spec = {
+  name: 'renamed-automation',
+  admin: true,
+  effect: 'write' as const,
+  description:
+    "Have people's automations that watch a folder in an account's or a group's home watch it under the home's new name, and say which shell lines and scripts still name the old one, which are for their owner to change. user-rename and group-rename run it; run it yourself when one warned that an automation still has the old name, or for a home renamed before",
+  args: [
+    { name: 'kind', type: 'string' as const, description: 'user or group, what was renamed' },
+    { name: 'from', type: 'string' as const, description: 'the old name' },
+    { name: 'to', type: 'string' as const, description: 'the new name' },
+  ],
+  flags: [],
+  examples: ['renamed-automation user peggy peggy.wren'],
+  returns: 'AutomationsRenamed: automations, the names of those that were changed, and left (automation, owner, node or script), what still names the old home',
+};
+
+export default renamedAutomation;

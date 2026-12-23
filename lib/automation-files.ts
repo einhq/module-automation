@@ -14,8 +14,8 @@
  * `enabled` attr of `/etc/automations.d`, by name.
  */
 
-import type { DeviceAttrs, EndpointAttrs } from '@ein/api';
-import { type Access, ADMIN_ACCESS, type NodeProps, type NodeVFS, readTail, SYSTEM_TIME_ZONE, type UserAttrs, verifyAccess } from '@ein/client';
+import type { DeviceAttrs, EndpointAttrs, FormerUser } from '@ein/api';
+import { type Access, ADMIN_ACCESS, type NodeProps, type NodeVFS, readFormerUsers, readTail, SYSTEM_TIME_ZONE, type UserAttrs, verifyAccess } from '@ein/client';
 import { devicePath, USERS_PATH } from '@ein/paths';
 import { parse } from '@std/yaml';
 import type { AutomationProblem, AutomationSpec, AutomationValue } from './api.ts';
@@ -115,28 +115,20 @@ export const readText = async (vfs: NodeVFS, access: Access, path: string): Prom
   }
 };
 
-const encoder = new TextEncoder();
-
 /**
  * Write `text` at `path`: a new file on the db tier, its owner's alone to change and open to pass
- * through, so its scripts can be children of it; an old one in place, its children kept.
+ * through, so its scripts can be children of it; an old one's text replaced in one step, its children kept.
  */
 export const writeText = async (vfs: NodeVFS, access: Access, path: string, text: string, mode = 0o755): Promise<boolean> => {
   const created = !(await vfs.exists(access, path));
-  const bytes = encoder.encode(text);
   if (created) {
     const at = path.lastIndexOf('/');
     await vfs.create(access, 'file', path.slice(0, at) || '/', path.slice(at + 1), {
       props: { uid: access.uid, mode, tier: 'db' },
-      attrs: { name: path.slice(at + 1), mimetype: path.endsWith('.json') ? 'application/json' : 'application/yaml', size: bytes.length },
+      attrs: { name: path.slice(at + 1), mimetype: path.endsWith('.json') ? 'application/json' : 'application/yaml', size: 0 },
     });
   }
-  const handle = await vfs.open(access, path, { mode: 'w' });
-  try {
-    await handle.write(bytes);
-  } finally {
-    await handle.close();
-  }
+  await vfs.rewrite(access, path, () => text);
   return created;
 };
 
@@ -207,20 +199,30 @@ export const readAutomationFiles = async (vfs: NodeVFS, access: Access): Promise
   return files;
 };
 
-/** An account's name by its uid, and its access: what an automation of its runs with. */
+/** Accounts' names by their uids. */
 export const accounts = (vfs: NodeVFS) => {
   const names = new Map<number, string>();
-  return {
-    async nameOf(uid: number): Promise<string> {
-      if (!names.has(uid)) {
-        for (const entry of await vfs.children<UserAttrs>(ADMIN_ACCESS, USERS_PATH).catch(() => [])) {
-          if (entry.node.type === 'user' && typeof entry.node.attrs.uid === 'number') names.set(entry.node.attrs.uid, entry.name);
-        }
+  let former: Promise<Map<number, FormerUser>> | undefined;
+  const accountOf = async (uid: number): Promise<string | undefined> => {
+    if (!names.has(uid)) {
+      for (const entry of await vfs.children<UserAttrs>(ADMIN_ACCESS, USERS_PATH).catch(() => [])) {
+        if (entry.node.type === 'user' && typeof entry.node.attrs.uid === 'number') names.set(entry.node.attrs.uid, entry.name);
       }
-      return names.get(uid) ?? String(uid);
+    }
+    return names.get(uid);
+  };
+  return {
+    /** The account of `uid`, by the name an access is looked up with; the number when there is none, whose name another account may have now. */
+    async nameOf(uid: number): Promise<string> {
+      return await accountOf(uid) ?? String(uid);
+    },
+    /** What `uid` is shown as: its account's name, a deleted one's too. */
+    async shownAs(uid: number): Promise<string> {
+      return await accountOf(uid) ?? (await (former ??= readFormerUsers(vfs))).get(uid)?.username ?? String(uid);
     },
     forget(): void {
       names.clear();
+      former = undefined;
     },
   };
 };
