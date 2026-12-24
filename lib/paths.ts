@@ -15,7 +15,7 @@ export const MODULE_AUTOMATIONS_DIR = '/etc/automations.d';
 export const RUN_LOGS_DIR = '/var/logs/automations';
 /** A module automation's run log, under its module's name. */
 export const MODULE_RUN_LOGS_DIR = '/var/logs/automations.d';
-/** What each automation waits for (its timers' deadlines), kept over a restart. */
+/** What each automation waits for (its timers' deadlines) and what its nodes last sent, kept over a restart. */
 export const STATE_DIR = '/var/lib/automations';
 export const MODULE_STATE_DIR = '/var/lib/automations.d';
 /** The bus messages the engine reads, kept while it is down. */

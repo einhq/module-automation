@@ -447,3 +447,39 @@ export const fingerprint = (spec: AutomationSpec): string => {
   });
   return JSON.stringify({ enabled: spec.enabled !== false, nodes });
 };
+
+/** The setting of each kind of node that says how long it waits. */
+export const WAIT_SETTINGS: Record<string, string | undefined> = { timer: 'off-after', held: 'for', delay: 'for', debounce: 'for', throttle: 'for' };
+
+/** The outputs of `from` that are wired to `to`. */
+const outputsTo = (automation: Automation, from: string, to: string): string[] =>
+  Object.entries(automation.nodes.get(from)?.wires ?? {}).flatMap(([output, targets]) => targets.includes(to) ? [output] : []).sort();
+
+/**
+ * The nodes of `next` that are told something else than in `was`: new ones, those of another kind or
+ * with other settings, those wired otherwise, and every node after one of these. The settings of a node
+ * that waits (`WAIT_SETTINGS`) say how long, not what for, so they do not count.
+ */
+export const toldOtherwise = (was: Automation, next: Automation): Set<string> => {
+  const settings = ({ type, config }: Node) => JSON.stringify(WAIT_SETTINGS[type] ? type : [type, Object.entries(config).sort(([a], [b]) => a < b ? -1 : 1)]);
+  const wiredFrom = (automation: Automation, id: string) =>
+    JSON.stringify((automation.senders.get(id) ?? []).map((from) => [from, outputsTo(automation, from, id)]).sort(([a], [b]) => a < b ? -1 : 1));
+  const told = new Set<string>();
+  const add = (id: string) => {
+    if (told.has(id)) return;
+    told.add(id);
+    for (const to of Object.values(next.nodes.get(id)!.wires).flat()) add(to);
+  };
+  for (const [id, node] of next.nodes) {
+    const before = was.nodes.get(id);
+    if (!before || settings(before) !== settings(node) || wiredFrom(was, id) !== wiredFrom(next, id)) add(id);
+  }
+  return told;
+};
+
+/**
+ * The senders of the node `id` of `next` that tell it something else than in `was`: those `told`
+ * something else themselves (`toldOtherwise`), and those wired to it otherwise.
+ */
+export const sendersOtherwise = (was: Automation, next: Automation, told: Set<string>, id: string): Set<string> =>
+  new Set((next.senders.get(id) ?? []).filter((from) => told.has(from) || outputsTo(was, from, id).join() !== outputsTo(next, from, id).join()));

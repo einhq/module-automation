@@ -97,6 +97,14 @@ export type AutomationsRenamed = {
   left: { automation: string; owner: string; node?: string; script?: string }[];
 };
 
+/** `moved-automation`: what followed moved nodes, and what is its owner's own text and still names a path one had. */
+export type AutomationsMoved = {
+  /** The names of the automations whose folders were set to their new paths. */
+  automations: string[];
+  /** Each node and script of an automation that still names an old path, and that path. */
+  left: (AutomationsRenamed['left'][number] & { path: string })[];
+};
+
 /** `automation-status <name>`: what each node of a running automation last did. */
 export type AutomationRunStatus = { name: string; running: boolean; problems: AutomationProblem[]; nodes: Record<string, AutomationNodeStatus> };
 

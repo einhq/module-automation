@@ -5,11 +5,14 @@
  * as part of the line; an automation whose owner may not read what it reads, or that others may
  * change, is held back and says why; its own script, a child of its file, runs as its owner and
  * sends its lines on its outputs, and is not run while others may change it; a file coming into a
- * folder is sent once written, and only
- * one its owner may read; a timer runs on over a restart of the service and a move of its node; a
- * module's automation runs and only the administrator turns it off; an event reaches an automation
- * only when its owner may read the node it is about, and only the administrator's raise one; and
- * the commands say all that.
+ * folder is sent once written, and only one its owner may read; a timer runs on over a restart of
+ * the service and a move of its node, and one on a device's reading that runs out while the service
+ * is stopped is carried out, as is a change a reading brings meanwhile, and a held node waits from the
+ * first reading over a restart and does not wait again once it has sent and its automation is changed; what one
+ * kept is forgotten when it is turned off or removed, while the service is stopped or it is held back
+ * too, but not for being held back as the service starts; a module's automation runs and only the administrator turns it off; an
+ * event reaches an automation only when its owner may read the node it is about, and only the
+ * administrator's raise one; and the commands say all that.
  */
 
 import { assert, assertEquals, assertStringIncludes } from '@std/assert';
@@ -209,6 +212,203 @@ Deno.test({ name: 'automation engine', sanitizeResources: false, sanitizeOps: fa
       await anna.execString(`automation-set timer --yaml ${quoted(TIMER(300))}`);
       await admin.execString('service restart automation-engine');
       await until('timer.txt', () => admin.execString('cat /home/anna/timer.txt'), (text) => text.trim() === 'done');
+    });
+
+    await t.step("a timer on a device's reading that runs out while the service is stopped is carried out when it starts", async () => {
+      await admin.execString('device-create stair-sensor --driver webhook');
+      const motion = (value: boolean) => admin.execString(`echo '{"motion": ${value}}' > /dev/stair-sensor`);
+      await motion(true);
+      const spec = `nodes:
+  motion: {type: device, endpoint: stair-sensor/motion, to: [linger]}
+  linger: {type: timer, off-after: 5s, to: {false: [done]}}
+  done: {type: shell, run: 'echo off >> /home/anna/stair.txt'}
+`;
+      await until('the reading', () => anna.execString('tail -n 1 /dev/stair-sensor/motion'), (text) => text.includes('true'));
+      await anna.execString(`automation-set stair --yaml ${quoted(spec)}`);
+      await running('stair');
+      await motion(false);
+      await until('the wait', () => anna.execJson<AutomationRunStatus>('automation-status stair'), (status) => status.nodes.linger?.due !== undefined);
+      await admin.execString('service stop automation-engine');
+      await new Promise((resolve) => setTimeout(resolve, 5500));
+      await admin.execString('service start automation-engine');
+      await until('stair.txt', () => admin.execString('cat /home/anna/stair.txt'), (text) => text.trim() === 'off');
+    });
+
+    await t.step("a held node's wait goes on over a restart when a later reading says the same, before the stop or during it", async () => {
+      await admin.execString('device-create freezer --driver webhook');
+      const reads = (degrees: number) => admin.execString(`echo '{"temperature": ${degrees}}' > /dev/freezer`);
+      const status = (name: string) => anna.execJson<AutomationRunStatus>(`automation-status ${name}`);
+      const heard = (name: string, degrees: number) => until(`${name} at ${degrees}`, () => status(name), ({ nodes }) => nodes.in.value === degrees);
+      const dueOf = async (name: string) => (await until('the wait', () => status(name), ({ nodes }) => nodes.warm?.due !== undefined)).nodes.warm.due;
+      const spec = (wait: string) =>
+        `nodes:
+  in: {type: device, endpoint: freezer/temperature, to: [thawing]}
+  thawing: {type: compare, above: -10, to: [warm]}
+  warm: {type: held, for: ${wait}, to: {true: [warn]}}
+  warn: {type: shell, run: 'echo warm >> /home/anna/freezer.txt'}
+`;
+      await reads(-20);
+      await until('the reading', () => anna.execString('tail -n 1 /dev/freezer/temperature'), (text) => text.includes('-20'));
+      for (const [name, wait] of [['freezer-hour', '1h'], ['freezer', '5s']]) {
+        await anna.execString(`automation-set ${name} --yaml ${quoted(spec(wait))}`);
+        await running(name);
+      }
+      await reads(-5);
+      const due = await dueOf('freezer-hour');
+      await reads(-4);
+      await heard('freezer-hour', -4);
+      await admin.execString('service stop automation-engine');
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      await reads(-3);
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      await admin.execString('service start automation-engine');
+      await heard('freezer-hour', -3);
+      assertEquals(await dueOf('freezer-hour'), due);
+      const log = await until('the log', () => anna.execString('JSON_OUTPUT=0 log-read /var/logs/automations/freezer'), (text) => text.includes('"action"'));
+      assertStringIncludes(log, '"late"', 'five seconds after the first reading above the limit, not after the last');
+      assertEquals((await admin.execString('cat /home/anna/freezer.txt')).trim(), 'warm');
+    });
+
+    await t.step('a throttle goes on from when it last sent over a restart, and the nodes after it know what that was', async () => {
+      await admin.execString('device-create cellar --driver webhook');
+      const reads = (reading: Record<string, unknown>) => admin.execString(`echo '${JSON.stringify(reading)}' > /dev/cellar`);
+      const status = (what: string, done: (nodes: AutomationRunStatus['nodes']) => boolean) =>
+        until(what, () => anna.execJson<AutomationRunStatus>('automation-status cellar'), ({ nodes }) => done(nodes));
+      await reads({ damp: false, dark: false });
+      await until('the reading', () => anna.execString('tail -n 1 /dev/cellar/dark'), (text) => text.includes('false'));
+      await anna.execString(`automation-set cellar --yaml ${
+        quoted(`nodes:
+  damp: {type: device, endpoint: cellar/damp, to: [seldom]}
+  seldom: {type: throttle, for: 1h, to: [both]}
+  dark: {type: device, endpoint: cellar/dark, to: [both]}
+  both: {type: aggregate, fn: count, to: [warn]}
+  warn: {type: shell, run: 'echo $VALUE >> /home/anna/cellar.txt'}
+`)
+      }`);
+      await running('cellar');
+      await reads({ damp: true });
+      const { nodes: { seldom } } = await status('the wait', ({ seldom }) => seldom.due !== undefined);
+      await admin.execString('service restart automation-engine');
+      const again = await status('the wait again', ({ seldom }) => seldom?.due !== undefined);
+      assertEquals([again.nodes.seldom.due, again.nodes.seldom.value, again.nodes.both.value], [seldom.due, false, 0]);
+      await reads({ dark: true });
+      await until('cellar.txt', () => admin.execString('cat /home/anna/cellar.txt'), (text) => text.trim() === '1');
+    });
+
+    await t.step('a held node that has sent does not wait again when its automation is changed', async () => {
+      const status = () => anna.execJson<AutomationRunStatus>('automation-status freezer');
+      const { spec } = await anna.execJson<AutomationDetail>('automation-show freezer');
+      await admin.execString(`echo '{"temperature": -2}' > /dev/freezer`);
+      await until('the reading', status, ({ nodes }) => nodes.in.value === -2);
+      await anna.execString(
+        `automation-set freezer --yaml ${
+          quoted(JSON.stringify({ ...spec, nodes: { ...spec!.nodes, told: { type: 'debug' }, warm: { ...spec!.nodes.warm, to: { true: ['warn', 'told'] } } } }))
+        }`,
+      );
+      const { nodes } = await until('the change', status, (each) => each.nodes.told !== undefined);
+      assertEquals([nodes.warm.value, nodes.warm.due], [true, undefined]);
+    });
+
+    await t.step('a held node that hears another sensor since the service stopped does not go by what it had sent for the old one', async () => {
+      await admin.execString('device-create larder --driver webhook');
+      await admin.execString(`echo '{"temperature": -1}' > /dev/larder`);
+      await until('the reading', () => anna.execString('tail -n 1 /dev/larder/temperature'), (text) => text.includes('-1'));
+      const status = () => anna.execJson<AutomationRunStatus>('automation-status freezer');
+      const { spec } = await anna.execJson<AutomationDetail>('automation-show freezer');
+      const nodes = { ...spec!.nodes, warm: { ...spec!.nodes.warm, for: '1h' } };
+      await anna.execString(`automation-set freezer --yaml ${quoted(JSON.stringify({ ...spec, nodes }))}`);
+      const kept = async () => JSON.parse(await admin.execString('cat /var/lib/automations/freezer.json'));
+      await until('the hour kept', kept, (file) => file.sent.warm === true && file.spec.nodes.warm.for === '1h');
+      await admin.execString('service stop automation-engine');
+      await anna.execString(
+        `automation-set freezer --yaml ${quoted(JSON.stringify({ ...spec, nodes: { ...nodes, in: { ...spec!.nodes.in, endpoint: 'larder/temperature' } } }))}`,
+      );
+      await admin.execString('service start automation-engine');
+      const after = await until('the larder', status, (each) => each.nodes.in?.value === -1);
+      assertEquals([after.nodes.warm.value, after.nodes.warm.due !== undefined], [undefined, true]);
+    });
+
+    await t.step('one turned off, removed or made invalid while the service is stopped waits anew once it is back, one held back meanwhile does not', async () => {
+      const spec = (wait: string) =>
+        `nodes:
+  in: {type: device, endpoint: larder/temperature, to: [thawing]}
+  thawing: {type: compare, above: -10, to: [warm]}
+  warm: {type: held, for: ${wait}, to: {true: [warn]}}
+  warn: {type: debug}
+`;
+      const status = (name: string) => anna.execJson<AutomationRunStatus>(`automation-status ${name}`);
+      const set = (name: string, wait: string) => anna.execString(`automation-set ${name} --yaml ${quoted(spec(wait))}`);
+      const keeps = async (name: string) => (await admin.exec(`stat /var/lib/${name}.json`)).success;
+      const names = ['kept-off', 'kept-gone', 'kept-bad', 'kept-on'];
+      const module = '/etc/automations.d/kept/off.yaml';
+      for (const name of names) await set(name, '1s');
+      await admin.execString(`mkdir -p /etc/automations.d/kept && echo ${quoted(spec('1s'))} > ${module}`);
+      for (const name of [...names, 'kept/off']) await running(name);
+      const files = [...names.map((name) => `automations/${name}`), 'automations.d/kept/off'];
+      for (const file of files) {
+        await until(`${file} kept`, async () => JSON.parse(await admin.execString(`cat /var/lib/${file}.json`)), ({ sent }) => sent.warm === true);
+      }
+
+      await admin.execString('service stop automation-engine');
+      // One that had sent true sends nothing more, whatever its wait; one that has forgotten that waits the hour.
+      for (const name of ['kept-off', 'kept-on']) await set(name, '1h');
+      await anna.execString('automation-disable kept-off && rm /etc/automations/kept-gone.yaml');
+      await anna.execString(`automation-set kept-bad --draft --yaml ${quoted('nodes: {a: {type: delay}}')}`);
+      await admin.execString('automation-disable kept/off');
+      const mode = (await admin.execJson<{ props: { mode: number } }>('stat /dev/larder/temperature')).props.mode & 0o777;
+      await admin.execString('chmod 600 /dev/larder/temperature');
+      await admin.execString('service start automation-engine');
+      await until(
+        'held back',
+        () => admin.execJson<AutomationSummary[]>('automations'),
+        (list) => (list.find((each) => each.name === 'kept-on')?.problems.length ?? 0) > 0,
+      );
+      await until('the others forgotten', () => Promise.all(files.map(keeps)), (each) => each.join() === 'false,false,false,true,false');
+
+      await admin.execString(`chmod ${mode.toString(8)} /dev/larder/temperature`);
+      await admin.execString('service restart automation-engine');
+      await running('kept-on');
+      const { nodes } = await status('kept-on');
+      assertEquals([nodes.warm.value, nodes.warm.due], [true, undefined], 'it had sent, and does not wait again');
+      await anna.execString('automation-enable kept-off');
+      await running('kept-off');
+      const back = (await status('kept-off')).nodes.warm;
+      assertEquals([back.value, back.due !== undefined], [undefined, true], 'it waits anew');
+
+      await admin.execString('service stop automation-engine');
+      await admin.execString('chmod 600 /dev/larder/temperature');
+      await admin.execString('service start automation-engine');
+      await until(
+        'held back again',
+        () => admin.execJson<AutomationSummary[]>('automations'),
+        (list) => (list.find((each) => each.name === 'kept-on')?.problems.length ?? 0) > 0,
+      );
+      assertEquals(await keeps('automations/kept-on'), true);
+      await anna.execString('automation-disable kept-on');
+      await until('forgotten once it is off', () => keeps('automations/kept-on'), (kept) => !kept);
+      await admin.execString(
+        `chmod ${mode.toString(8)} /dev/larder/temperature && rm /etc/automations/kept-off.yaml /etc/automations/kept-bad.yaml /etc/automations/kept-on.yaml`,
+      );
+      await admin.execString('rm -r /etc/automations.d/kept');
+    });
+
+    await t.step('a reading that comes while the service is stopped switches what it changes when it starts', async () => {
+      const motion = (value: boolean) => admin.execString(`echo '{"motion": ${value}}' > /dev/stair-sensor`);
+      const spec = `nodes:
+  motion: {type: device, endpoint: stair-sensor/motion, to: [moving]}
+  moving: {type: compare, is: true, to: [note]}
+  note: {type: shell, run: 'echo "$VALUE" >> /home/anna/moving.txt'}
+`;
+      await anna.execString(`automation-set moving --yaml ${quoted(spec)}`);
+      await running('moving');
+      await admin.execString('service stop automation-engine');
+      await motion(true);
+      await until('the reading', () => anna.execString('tail -n 1 /dev/stair-sensor/motion'), (text) => text.includes('true'));
+      await admin.execString('service start automation-engine');
+      const written = () => admin.execString('cat /home/anna/moving.txt');
+      await until('moving.txt', written, (text) => text.trim() === 'on');
+      await motion(false);
+      await until('moving.txt again', written, (text) => text.trim().split('\n').join() === 'on,off');
     });
 
     await t.step('one whose owner may not read what it reads is held back, saying why, and runs once she may', async () => {

@@ -15,8 +15,12 @@
  * reaches pipelines, not automations, so two cannot set each other off for ever.
  *
  * A file whose change does not change how it runs (a node moved, a label) keeps its engine and
- * timers. A changed one starts afresh, primed, and takes over the deadlines its nodes waited for;
- * so does every one when the service starts, from the deadlines kept in its state file.
+ * timers. A changed one starts afresh, primed, and takes over the deadlines its nodes waited for, what
+ * they last sent and when a throttle did, those the change tells something else aside; so does every one when the
+ * service starts, from its state file, whether it was changed meanwhile or not: what came while the
+ * service was down is a change from that. What one kept is forgotten when it is turned off, removed or
+ * made invalid, while the service is stopped too; one held back for its owner's rights as the service
+ * starts keeps it until it may run.
  *
  * It also runs the `virtual` driver (`virtual.ts`), whose devices' readings it works out from the
  * same messages.
@@ -42,10 +46,11 @@ import {
   shq,
   verifyAccess,
 } from '@ein/client';
-import type { AutomationProblem, AutomationValue } from './api.ts';
+import type { AutomationProblem, AutomationSpec, AutomationValue } from './api.ts';
 import {
   accounts,
   type AutomationFile,
+  automationPath,
   endpointState,
   folderReadable,
   localTime,
@@ -55,22 +60,25 @@ import {
   runLogPath,
   scriptProblem,
   scriptsPath,
+  stateNames,
   statePath,
   writeText,
 } from './automation-files.ts';
 import {
   type Action,
   AutomationEngine,
-  type Deadline,
   type DeviceEvent,
   eventMatches,
   type FactEvent,
   type FileEvent,
+  type HandedOver,
+  handedOver,
+  type Kept,
   type LogEntry,
   type Message,
   readsOf,
 } from './automations/engine.ts';
-import { fingerprint } from './automations/graph.ts';
+import { type Automation, fingerprint, readAutomation } from './automations/graph.ts';
 import {
   AUTOMATION_EVENTS_QUEUE,
   AUTOMATIONS_DIR,
@@ -92,7 +100,7 @@ const TICK_MS = 10_000;
 const RELOAD_DELAY_MS = 1000;
 /** How often the owners' rights are checked again. */
 const RECHECK_MS = 60_000;
-/** How often deadlines that changed are written to the state files. */
+/** How often what the automations keep over a restart is written to their state files, when it changed. */
 const SAVE_MS = 5000;
 /** A message said this long before the service started moves state but acts on nothing; a deadline this late is dropped. */
 const STALE_MS = 60_000;
@@ -106,6 +114,9 @@ type ServiceOptions = {
   automationGid?: number;
 };
 
+/** An automation's state file: what its engine kept, and the graph it ran then. */
+type StateFile = Kept & { spec: AutomationSpec };
+
 type Run = {
   file: AutomationFile;
   engine: AutomationEngine;
@@ -117,7 +128,7 @@ type Run = {
   hears: Set<string>;
   /** The events it listens for, as patterns. */
   events: string[];
-  /** The deadlines last written to its state file. */
+  /** What was last written to its state file. */
   saved: string;
   /** Its file nodes' folders, watched as its owner. */
   watches: { unsubscribe(): Promise<void> }[];
@@ -207,6 +218,10 @@ export const runAutomationService = async ({ cmd, stopped, automationGid }: Serv
   const virtual = cmd.sys.devices ? await startVirtualDevices(cmd, log) : undefined;
   const users = accounts(vfs);
   const runs = new Map<string, Run>();
+  /** The automations whose state file no run has: what they kept when the service, or their run, last stopped. */
+  const unclaimed = new Set(await stateNames(vfs));
+  /** Whether what waited in the devices' queue when the service started has been handed on. */
+  let caughtUp = false;
   /** Every automation read, with why it does not run. */
   let known = new Map<string, AutomationProblem[]>();
   const state = {
@@ -302,35 +317,59 @@ export const runAutomationService = async ({ cmd, stopped, automationGid }: Serv
     return node !== undefined && verifyAccess(access, node.props, 'w');
   };
 
-  const readDeadlines = async (name: string): Promise<Deadline[]> => {
+  /**
+   * What a starting automation takes over from its state file. One changed since the file was written
+   * takes over what still holds for its nodes, as one changed while it runs does; nothing when the
+   * graph it had can no longer be read.
+   */
+  const readKept = async (name: string, spec: AutomationSpec, automation: Automation): Promise<Partial<HandedOver>> => {
     try {
-      const deadlines = JSON.parse(await readText(vfs, ADMIN_ACCESS, statePath(name)));
-      return Array.isArray(deadlines) ? deadlines : [];
+      const file: Kept & { spec?: AutomationSpec } | Kept['deadlines'] = JSON.parse(await readText(vfs, ADMIN_ACCESS, statePath(name)));
+      // 0.6.1 and older kept the deadlines alone.
+      if (Array.isArray(file)) return { deadlines: file };
+      const { spec: before, ...kept } = file;
+      // 0.6.2-dev.5 and older did not keep the graph.
+      if (!before || fingerprint(before) === fingerprint(spec)) return kept;
+      const was = readAutomation(before).automation;
+      return was ? handedOver(kept, was, automation, Date.now()) : {};
     } catch {
-      return [];
+      return {};
     }
   };
 
-  const saveDeadlines = async (run: Run) => {
-    const text = JSON.stringify(run.engine.pending());
+  const saveKept = async (run: Run) => {
+    const kept: StateFile = { ...run.engine.keeps(), spec: run.file.spec! };
+    const text = JSON.stringify(kept);
     if (text === run.saved) return;
     run.saved = text;
     const path = statePath(run.file.name);
     if (run.file.module) await vfs.ensure(ADMIN_ACCESS, 'directory', MODULE_STATE_DIR, run.file.module, { props: { mode: 0o700 } });
     await writeText(vfs, ADMIN_ACCESS, path, text, 0o600);
+    // Stopped while this was written: the next load forgets it, unless the automation may run.
+    if (!runs.has(run.file.name)) unclaimed.add(run.file.name);
   };
 
-  /** Stop an automation; `forget` its deadlines too when it stops for good, not for a restart. */
+  /** Forget what an automation kept; a state file that could not be removed stays among the unclaimed, for the next load. */
+  const forgetKept = async (name: string) => {
+    const path = statePath(name);
+    unclaimed.add(name);
+    await vfs.unlink(ADMIN_ACCESS, path, parent(path)).catch(() => {});
+    if (!(await vfs.exists(ADMIN_ACCESS, path).catch(() => true))) unclaimed.delete(name);
+  };
+
+  /** Stop an automation; `forget` what it keeps too when it stops for good, not for a restart. */
   const stopRun = async (name: string, forget = false) => {
     const run = runs.get(name);
     run?.engine.stop();
     for (const watch of run?.watches ?? []) await watch.unsubscribe().catch(() => {});
     runs.delete(name);
-    if (run && forget) await vfs.unlink(ADMIN_ACCESS, statePath(name), parent(statePath(name))).catch(() => {});
+    if (!run) return;
+    if (forget) await forgetKept(name);
+    else unclaimed.add(name);
   };
 
-  /** Start an automation: primed as its owner, with the deadlines it waited for. */
-  const start = async (file: AutomationFile, owner: string, access: Access, key: string, deadlines: Deadline[]): Promise<Run> => {
+  /** Start an automation: primed as its owner, with what the run before it kept. */
+  const start = async (file: AutomationFile, owner: string, access: Access, key: string, kept: Partial<HandedOver>): Promise<Run> => {
     const run = { file, owner, access, key, hears: new Set<string>(), events: [] as string[], saved: '', watches: [] as Run['watches'] } as Run;
     run.engine = new AutomationEngine(file.name, file.automation!, {
       schedule: (fn, ms) => {
@@ -353,9 +392,7 @@ export const runAutomationService = async ({ cmd, stopped, automationGid }: Serv
       const seed = await endpointState(vfs, access, endpoint);
       if (seed.value !== undefined && seed.at !== undefined) values.set(endpoint, { value: seed.value, at: seed.at });
     }
-    run.engine.prime({ values, online: await onlineOf(vfs, access, devices) });
-    run.engine.restore(deadlines, STALE_MS);
-    run.saved = JSON.stringify(deadlines);
+    run.engine.prime({ values, online: await onlineOf(vfs, access, devices) }, { ...kept, maxLateMs: STALE_MS });
     // As the run's owner, read again each event: the VFS passes on only what they may read now.
     for (const folder of folders) {
       const watch = await vfs.subscribe?.(() => run.access, (event) => {
@@ -379,6 +416,7 @@ export const runAutomationService = async ({ cmd, stopped, automationGid }: Serv
       const was = runs.get(file.name);
       if (!file.enabled || problems.length || !file.automation) {
         await stopRun(file.name, true);
+        if (unclaimed.has(file.name)) await forgetKept(file.name);
         next.set(file.name, problems);
         continue;
       }
@@ -403,12 +441,12 @@ export const runAutomationService = async ({ cmd, stopped, automationGid }: Serv
           next.set(file.name, []);
           continue;
         }
-        // A changed automation takes over what its nodes of the same kind waited for.
-        const deadlines = was
-          ? was.engine.pending().filter((deadline) => file.automation!.nodes.get(deadline.node)?.type === was.file.automation?.nodes.get(deadline.node)?.type)
-          : await readDeadlines(file.name);
+        const kept = was ? was.engine.handOver(file.automation) : await readKept(file.name, file.spec!, file.automation);
         await stopRun(file.name);
-        runs.set(file.name, await start(file, owner, access, key, deadlines));
+        const run = await start(file, owner, access, key, kept);
+        runs.set(file.name, run);
+        unclaimed.delete(file.name);
+        if (caughtUp) run.engine.caughtUp();
         next.set(file.name, []);
         await log(`${file.name}: ${was ? 'changed, started again' : 'started'}, as ${owner}`);
       } catch (error) {
@@ -421,6 +459,10 @@ export const runAutomationService = async ({ cmd, stopped, automationGid }: Serv
         await stopRun(name, true);
         await log(`${name}: gone, stopped`);
       }
+    }
+    for (const name of [...unclaimed]) {
+      // One whose file is there and could not be read is not gone.
+      if (!next.has(name) && !(await vfs.exists(ADMIN_ACCESS, automationPath(name)).catch(() => true))) await forgetKept(name);
     }
     const held = [...next].filter(([, problems]) => problems.length);
     if (held.length && !recheck) await log(`not run: ${held.map(([name, problems]) => `${name}: ${problems[0].message}`).join('; ')}`);
@@ -484,7 +526,7 @@ export const runAutomationService = async ({ cmd, stopped, automationGid }: Serv
     virtual?.recheck().catch((error) => log(`checking the virtual devices again: ${error}`));
   }, RECHECK_MS);
   const save = setInterval(() => {
-    for (const run of runs.values()) saveDeadlines(run).catch((error) => log(`${run.file.name}: keeping its deadlines: ${error}`));
+    for (const run of runs.values()) saveKept(run).catch((error) => log(`${run.file.name}: keeping its state: ${error}`));
   }, SAVE_MS);
 
   const abort = new AbortController();
@@ -507,7 +549,12 @@ export const runAutomationService = async ({ cmd, stopped, automationGid }: Serv
   })().catch((error) => log(`reading events: ${error}`));
   try {
     queue = await vfs.open(cmd.access, AUTOMATIONS_QUEUE, { mode: 'r+' });
+    let waiting = await queue.size();
     while (!stopping) {
+      if (!caughtUp && waiting-- <= 0) {
+        caughtUp = true;
+        for (const run of runs.values()) run.engine.caughtUp();
+      }
       const bytes = await queue.read(1, abort.signal);
       if (bytes.length === 0) continue;
       try {
@@ -528,7 +575,7 @@ export const runAutomationService = async ({ cmd, stopped, automationGid }: Serv
     clearInterval(recheck);
     clearInterval(save);
     clearTimeout(reload);
-    for (const run of runs.values()) await saveDeadlines(run).catch(() => {});
+    for (const run of runs.values()) await saveKept(run).catch(() => {});
     for (const name of [...runs.keys()]) await stopRun(name);
     await virtual?.stop();
     for (const subscription of subscriptions) await subscription?.unsubscribe().catch(() => {});

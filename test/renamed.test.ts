@@ -1,11 +1,11 @@
 /**
- * What a renamed home changes in automations: the folders their nodes watch, and nothing else in the
+ * What a renamed home, and any other folder that is moved, changes in automations: the folders their nodes watch, and nothing else in the
  * file, comments and layout included; an automation held back or running on the old folder runs on the
  * new one, and the shell lines and scripts that name the old home are said, not changed.
  */
 import { assertEquals, assertStringIncludes } from '@std/assert';
-import { createTestContext, type ShellClient } from '@ein/testing';
-import type { AutomationsRenamed, AutomationStatus, AutomationSummary } from '@automation/api';
+import { createTestContext, PATIENCE_MS, type ShellClient } from '@ein/testing';
+import type { AutomationsMoved, AutomationsRenamed, AutomationStatus, AutomationSummary } from '@automation/api';
 import { movePaths } from '../lib/renamed.ts';
 
 Deno.test('movePaths writes over the paths nodes are set to, and nothing else', () => {
@@ -87,6 +87,42 @@ nodes:
       });
       assertEquals((await bo.exec('renamed-automation group bergs family')).success, false);
       assertStringIncludes((await admin.exec('renamed-automation user anna')).error ?? '', 'the old name and the new one');
+    });
+
+    await t.step('a folder that gets another path is watched there, whoever moved it', async () => {
+      await admin.execString('mkdir -p /shared/One/files && chmod -R 777 /shared');
+      await bo.execString(`automation-set album --yaml '# the album
+nodes:
+  scan: {type: file, folder: "/shared/One/files", to: [note]} # in /shared/One
+  same: {type: event-in, event: "media.#", under: /shared/One}
+  note: {type: shell, run: "echo $VALUE >> /shared/seen.txt; ls /shared/One"}'`);
+      assertEquals((await summary('album')).running, true);
+      await admin.execString('mv /shared/One /shared/Two');
+      const until = async (check: () => Promise<boolean>) => {
+        for (const end = Date.now() + PATIENCE_MS; Date.now() < end && !(await check());) await new Promise((resolve) => setTimeout(resolve, 50));
+      };
+      await until(async () => (await admin.execString('cat /etc/automations/album.yaml')).includes('/shared/Two'));
+      assertEquals(
+        (await admin.execString('cat /etc/automations/album.yaml')).trim(),
+        `# the album
+nodes:
+  scan: {type: file, folder: "/shared/Two/files", to: [note]} # in /shared/One
+  same: {type: event-in, event: "media.#", under: /shared/Two}
+  note: {type: shell, run: "echo $VALUE >> /shared/seen.txt; ls /shared/One"}`,
+      );
+      await until(async () => (await summary('album')).running);
+      assertEquals((await summary('album')).problems, []);
+      await bo.execString('echo hello > /shared/Two/files/a.txt');
+      await until(async () => (await admin.exec('[ -e /shared/seen.txt ]')).success);
+      assertStringIncludes(await admin.execString('cat /shared/seen.txt'), '/shared/Two/files/a.txt');
+    });
+
+    await t.step('moved-automation by hand says what still names the old path; a path that leads somewhere is left', async () => {
+      const left = [{ automation: 'album', owner: 'bo', node: 'note', path: '/shared/One' }];
+      assertEquals(await admin.execJson<AutomationsMoved>('moved-automation /shared/One /shared/Two'), { automations: [], left });
+      assertEquals(await admin.execJson<AutomationsMoved>('moved-automation /shared/Two /shared/Three'), { automations: [], left: [] });
+      assertEquals((await bo.exec('moved-automation /shared/One /shared/Two')).success, false);
+      assertStringIncludes((await admin.exec('moved-automation /shared/One')).error ?? '', 'the old path and the new one');
     });
   } finally {
     for (const client of clients) client.close();

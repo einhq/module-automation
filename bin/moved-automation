@@ -1,0 +1,46 @@
+#!ts
+/**
+ * moved-automation — the new paths of moved nodes in the automations that watch them; what core's
+ * path-moved runs. A shell line or a script that names an old path is its owner's own text: it is
+ * said on stderr, and not changed.
+ *
+ *   moved-automation /archive/albums/Sommar_2020 /archive/albums/Sommaren_I_Exempelby
+ */
+
+import { type CmdReturn, type Command, readPathMoves } from '@ein/client';
+import type { AutomationsMoved } from '@automation/api';
+import { moveInAutomations } from '@automation/renamed';
+
+const movedAutomation = async (cmd: Command): CmdReturn => {
+  try {
+    const moved = await moveInAutomations(cmd, await readPathMoves(cmd));
+    if (cmd.json) await cmd.writeJSON(moved satisfies AutomationsMoved);
+    else for (const name of moved.automations) await cmd.writeLn(name);
+    for (const { automation, owner, node, script, path } of moved.left) {
+      await cmd.writeError(
+        `the automation ${automation} of ${owner}: its ${node ? `node ${node}` : `script ${script}`} still names ${path}, which was moved; change it by hand\n`,
+      );
+    }
+    return 0;
+  } catch (error) {
+    await cmd.writeError(`moved-automation: ${error instanceof Error ? error.message : error}\n`);
+    return 1;
+  }
+};
+
+movedAutomation.spec = {
+  name: 'moved-automation',
+  admin: true,
+  effect: 'write' as const,
+  description:
+    "Have people's automations that watch a folder that was moved, such as one in an album with a new name, watch it at its new path, and say which shell lines and scripts still name the old one, which are for their owner to change. EiN runs it after every move; run it yourself for something moved before it did. A folder whose path still leads somewhere is left as it is",
+  args: [
+    { name: 'from', type: 'string' as const, description: 'the path it had; or - to read moves from stdin, a line of JSON for each: {"from": "…", "to": "…"}' },
+    { name: 'to', type: 'string' as const, optional: true, description: 'the path it has now' },
+  ],
+  flags: [],
+  examples: ['moved-automation /archive/albums/Sommar_2020 /archive/albums/Sommaren_I_Exempelby'],
+  returns: 'AutomationsMoved: automations, the names of those that were changed, and left (automation, owner, node or script, path), what still names an old path',
+};
+
+export default movedAutomation;

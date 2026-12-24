@@ -64,9 +64,20 @@ export const automationName = (path: string): string | undefined => {
 /** The folder of an automation's own scripts, a child of its file. */
 export const scriptsPath = (name: string): string => `${automationPath(name)}/${SCRIPTS_FOLDER}`;
 
-/** An automation's run log, and where its deadlines are kept over a restart. */
+/** An automation's run log, and where what it keeps over a restart is. */
 export const runLogPath = (name: string): string => name.includes('/') ? `${MODULE_RUN_LOGS_DIR}/${name}` : `${RUN_LOGS_DIR}/${name}`;
 export const statePath = (name: string): string => name.includes('/') ? `${MODULE_STATE_DIR}/${name}.json` : `${STATE_DIR}/${name}.json`;
+
+/** The names of the automations that have a state file, whether there still is such an automation or not. */
+export const stateNames = async (vfs: NodeVFS): Promise<string[]> => {
+  const under = async (dir: string, prefix = '') =>
+    (await vfs.children(ADMIN_ACCESS, dir).catch(() => []))
+      .filter((child) => child.node.type === 'file' && child.name.endsWith('.json'))
+      .map((child) => `${prefix}${child.name.slice(0, -'.json'.length)}`);
+  const modules = await vfs.children(ADMIN_ACCESS, MODULE_STATE_DIR).catch(() => []);
+  const names = [...await under(STATE_DIR), ...(await Promise.all(modules.map(({ name }) => under(`${MODULE_STATE_DIR}/${name}`, `${name}/`)))).flat()];
+  return names.filter(isAutomationName);
+};
 
 /** Whether anyone but its owner may write a node: by its group or other bits, or an access list entry. */
 const othersMayWrite = (props: NodeProps): boolean => {
