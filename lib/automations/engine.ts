@@ -7,29 +7,35 @@
  * `script` read the latest value of each node wired into them. A node that says true or false (compare, and, or, not, timer, held, between, online)
  * sends only when that changes, unless its `every` is set.
  *
- * Quiet: what the engine is primed with (each endpoint's latest reading, read when it starts) and a
- * message it is told is stale (a retained reading, one that waited in the queue) set every node's
- * state as if it had come, but run no action. Timers count from when a reading came, not from when
- * the engine heard it, so a light whose motion ended four minutes before a restart still goes off a
- * minute after it; a delay or debounce due before the engine heard it runs nothing. A timer or held node
- * whose wait ran out while nothing ran does act, when that is not too long ago (`prime`).
+ * Quiet: a message told as an old one (an MQTT broker's retained reading) moves every node's state
+ * as if it had come, but runs no action. Timers count from when a reading came, not from when the
+ * engine heard it.
  *
- * After a restart the readings that came meanwhile are heard twice: the latest of each endpoint when
- * the engine is primed, and each in its turn from the queue. A node that sends only changes judges
- * those from the queue by what it had sent before the restart, not by what it was primed with.
- * What such a node says while priming begins a wait after it only when it is not what it had sent
- * before: a sensor that repeats its reading does not make a delay run again. What a node that
- * waits had sent on no reading tells, so that is kept, and is told to the nodes after it as a reading is.
- * A wait that priming begins gives way to the one the queue begins for the same news, and is not
- * carried out before the queue has handed on all that came meanwhile.
+ * Over a restart nothing is worked out anew. What an engine `keeps` is the whole state of its nodes,
+ * their waits and the time it had come to; the next one is put back there (`prime`), gathers what was
+ * said since, and once it has all of it (`caughtUp`) lives through that time on a clock of its own:
+ * what was said, the waits that ran out and the minutes that passed, each in its turn (`catchUp`). So
+ * it ends where one that never stopped would be, but for the actions of longer ago than `maxLateMs`,
+ * which are not done.
+ *
+ * A change of the automation (`handOver`) leaves the nodes that are told the same as before as they
+ * are. Those told something else (`toldOtherwise`) start afresh, quietly, from what the nodes before
+ * them said last (`startAfresh`). A timer among them that was on stays on, and waits its whole time from the change
+ * unless it is told true: what it lit always goes off. One that was off stays off, unless a node it did not hear
+ * before says true. What a delay, debounce or throttle among them waited with is sent on when it is due, unless it
+ * is told something else; a press or a time of day always is.
+ *
+ * An action set off and not begun is kept too, and done by the next engine. One that was begun is not done
+ * again, whether it was carried through or not.
  *
  * Nothing here knows the VFS, the shell or the clock: the service gives them in `EngineOptions`.
  */
 
+import { eventTypeMatches, pathIsUnder, textMatches, unmatchedField } from '@ein/api';
 import type { AutomationNodeStatus, AutomationValue as Value } from '../api.ts';
-import { type Automation, type Node, sendersOtherwise, toldOtherwise, WAIT_SETTINGS } from './graph.ts';
+import { type Automation, type Node, settingsOf, toldOtherwise, WAIT_SETTINGS } from './graph.ts';
 import { evaluate, type Expression, NoValueYet } from './math.ts';
-import { type Aggregate, aggregate, nameMatches, passes, printedOutputs, same, type Test, truthy, valueText } from './values.ts';
+import { type Aggregate, aggregate, passes, printedOutputs, same, type Test, truthy, valueText } from './values.ts';
 import { nameOfSender } from './graph.ts';
 import { type Location, minuteOf, type TimeOfDay } from './sun.ts';
 
@@ -41,20 +47,11 @@ export type Message = {
   at: number;
   /** A press, which never goes back to false by itself. */
   event?: boolean;
+  /** It goes back to a time of day, which like a press says that something happened, not how things are. */
+  moment?: boolean;
   /** How many nodes it passed: a guard against links that go round. */
   hops: number;
-  /** The node that sent it on. */
-  from?: string;
-  /** What the last node it passed that sends only changes said with it. */
-  said?: Said;
-  /** When the reading it goes back to was said, in ms, for one the engine is primed with or that may have come before it was. */
-  read?: number;
-  /** While priming: sent on before the restart already, and told for the nodes after it to know. */
-  known?: boolean;
 };
-
-/** One thing a node that sends only changes said. */
-type Said = { node: string; value: Value };
 
 /** What a device said, as the service hands it on. */
 export type DeviceEvent = {
@@ -107,85 +104,60 @@ export type LogEntry = {
 /** A node that sent, on which outputs; or one that held a value back, and why. */
 type Trace = { node: string; value: Value; outputs?: string[]; skipped?: string };
 
-/** What began a wait while priming, for what the queue hands on to be known as the same. */
-type Primed = Pick<Message, 'from' | 'said' | 'read'>;
+/** Something said to an engine. While it is behind it is gathered, and kept over a restart, so it is plain data. */
+type Heard =
+  & { at: number; quiet?: boolean }
+  & ({ device: DeviceEvent } | { fact: FactEvent } | { button: string } | { link: string; message: Message } | { file: string; path: string; folder: string });
 
-/** A pending deadline, kept over a restart: when it is due, what it will send, and when that was said; `primed` when priming began it and the queue has yet to. */
-type Deadline = { node: string; due: number; value?: Value; topic?: string; event?: boolean; at?: number; primed?: Primed };
+/** A wait: of which node, when it is over, and what began it. Of those due at once the lowest `order` goes first. */
+type Timer = { node: string; due: number; order: number; message: Message };
 
-/** Something an engine is told as of `at`, in ms: a reading, or what it had sent or waited for before a restart. */
-type Told = { at: number; tell: (engine: AutomationEngine) => void };
+/** An action set off by `message` at `at`, that has yet to be done. Plain data. */
+type Todo = { node: string; action: Action; message: Message; at: number };
 
-/** Of two told as of the same moment, the first stays first. */
-const byTime = (a: Told, b: Told) => a.at === b.at ? 0 : a.at - b.at;
+/** What a node keeps, over a restart too. Plain data. */
+type NodeState = {
+  value?: Value;
+  at?: number;
+  messages: number;
+  problem?: string;
+  /** What a true-or-false node last sent, an aggregate's last result. */
+  last?: Value;
+  /** The latest value of each node wired in. */
+  inputs: Record<string, Value>;
+  /** What it last sent on each output, the latest last. */
+  byOutput: Record<string, Message>;
+  /** A clock's `every` slot, its `at`'s day. */
+  slot?: number;
+  day?: string;
+  /** When a throttle last sent. */
+  sent?: number;
+};
 
-/** What a node that waits (`WAIT_SETTINGS`) last sent on. */
-type Passed = Pick<Message, 'value' | 'topic' | 'at' | 'event'>;
+/** The latest reading of each endpoint, `<device>/<endpoint>`. */
+type Readings = Record<string, { value: Value; at: number }>;
 
-/** What an engine leaves for the next one of its automation, over a restart. */
+/** What an engine leaves for the next one of its automation. Plain data. */
 export type Kept = {
-  deadlines: Deadline[];
-  /** What each node that sends only changes last sent. */
-  sent: Record<string, Value>;
-  /** What each node that waits last sent on, as it was told to the nodes after it; one that is not here has sent nothing. 0.6.2-dev.8 and older did not keep it. */
-  passed?: Record<string, Passed>;
-  /** When each throttle last sent, in ms, by the clock: `at` in `passed` is the reading's own time. Kept by the versions that keep `passed`. */
-  throttled?: Record<string, number>;
+  /** The time it had come to, in ms. Not there in what `keptBefore` reads: then every node starts afresh. */
+  at?: number;
+  /** When the clock was last looked at, in ms. */
+  ticked?: number;
+  nodes: Record<string, Partial<NodeState>>;
+  timers: Timer[];
+  readings: Readings;
+  /** When each endpoint that has presses was last pressed, in ms. */
+  pressed: Record<string, number>;
+  /** What was said since `at` that it had yet to live through. */
+  heard: Heard[];
+  /** The actions set off and not begun, the first first. */
+  todo?: Todo[];
+  /** After a change: the nodes that start afresh. */
+  afresh?: string[];
 };
 
-/** What an engine leaves for the one that runs its automation once that is changed. */
-export type HandedOver = {
-  /**
-   * `began` is when the wait began, in ms, where the node's own wait does not say it; `otherwise` the
-   * senders that tell a timer something else since the change.
-   */
-  deadlines: (Deadline & { began?: number; otherwise?: Set<string> })[];
-  sent: Record<string, Value>;
-  passed?: Record<string, Passed>;
-  throttled?: Record<string, number>;
-  /** The nodes the change has told something else: they start from their readings alone, a throttle from when it last sent too. */
-  anew: Set<string>;
-};
-
-/** What a timer or held node waited for before a restart; `over` once a later reading ended that wait, unless a held one is told true after it. */
-type KeptWait = { due: number; began: number; otherwise?: Set<string>; over?: boolean };
-
-/**
- * What an automation changed from `was` to `next` takes over of what it kept: the deadlines of the
- * nodes that keep their kind, and what those had sent that are told the same as before. A held node
- * that is told something else waits anew; a timer waits on, unless a sender that tells it something
- * else now says true (`otherwise`). A node given another time to wait waits that long from when
- * its wait began, until now at the earliest; one whose old time ran out while nothing ran is no less
- * late for a shorter one. A throttle keeps when it last sent, whatever it is told.
- */
-export const handedOver = (kept: Kept, was: Automation, next: Automation, now: number): HandedOver => {
-  const anew = toldOtherwise(was, next);
-  const deadlines = kept.deadlines.flatMap((deadline) => {
-    const before = was.nodes.get(deadline.node);
-    const node = next.nodes.get(deadline.node);
-    if (!before || node?.type !== before.type) return [];
-    if (node.type === 'held' && anew.has(node.id)) return [];
-    const setting = WAIT_SETTINGS[node.type];
-    if (!setting) return [deadline];
-    const waited = before.config[setting] as number;
-    const longer = (node.config[setting] as number) - waited;
-    const otherwise = node.type === 'timer' ? sendersOtherwise(was, next, anew, node.id) : undefined;
-    return [{
-      ...deadline,
-      ...(longer ? { due: Math.max(Math.min(now, deadline.due), deadline.due + longer), began: deadline.due - waited } : {}),
-      ...(otherwise?.size ? { otherwise } : {}),
-    }];
-  });
-  const only = <T>(of: Record<string, T>, keep: (id: string) => boolean) => Object.fromEntries(Object.entries(of).filter(([id]) => keep(id)));
-  const asBefore = (id: string) => next.nodes.has(id) && !anew.has(id);
-  return {
-    deadlines,
-    sent: only(kept.sent, asBefore),
-    ...(kept.passed ? { passed: only(kept.passed, asBefore) } : {}),
-    ...(kept.throttled ? { throttled: only(kept.throttled, (id) => next.nodes.get(id)?.type === 'throttle' && was.nodes.get(id)?.type === 'throttle') } : {}),
-    anew,
-  };
-};
+/** What is so as an engine starts: the latest reading of each endpoint, and which devices are there. */
+type Seeds = { values?: Map<string, { value: Value; at: number }>; online?: Map<string, boolean> };
 
 export type LocalTime = {
   /** `2026-11-09`. */
@@ -203,8 +175,10 @@ type EngineOptions = {
   localTime(ms: number): LocalTime;
   /** Do an action as the automation's owner; a shell's or script's answer is what it printed. */
   act(node: string, action: Action): Promise<Value | void>;
-  /** A link out's message, for every link in of that name of the same owner's. */
-  link?(name: string, message: Message): void;
+  /** Whether an action may begin now. One that may not is left for the next engine. */
+  mayAct?(): boolean;
+  /** A link out's message, for every link in of that name of the same owner's. `quiet` when it is too old for one that is not behind too. */
+  link?(name: string, message: Message, quiet: boolean): void;
   log?(entry: LogEntry): void;
   /** Each send, and each value held back, while not quiet: for following a run step by step. */
   trace?(trace: Trace): void;
@@ -227,36 +201,13 @@ const SHELL_TIMEOUT_MS = 30_000;
 const FILE_SETTLE_MS = 2000;
 /** The most files a file node waits on to be written: past it, the longest waiting is forgotten. */
 const MAX_WAITING_FILES = 1000;
-
-/** `order` counts the timers as they are set: of two due at the same moment, the first set goes first. */
-type Timer = { due: number; order: number; cancel: () => void; message?: Message; /** Priming began it. */ primed?: boolean };
-
-type NodeState = {
-  value?: Value;
-  at?: number;
-  messages: number;
-  problem?: string;
-  /** What a true-or-false node last sent, an aggregate's last result. */
-  last?: Value;
-  /** What `last` was before a restart, if anything, until the node hears something once primed. */
-  before?: { last?: Value };
-  /** The last thing it said while priming or in a rehearsal, when it sends only changes. */
-  said?: Said;
-  /** The latest value of each node wired in. */
-  inputs: Map<string, Value>;
-  /** What it last sent on each output, and when. */
-  byOutput: Map<string, { value: Value; at: number }>;
-  timers: Timer[];
-  /** A clock's `every` slot, its `at`'s day. */
-  slot?: number;
-  day?: string;
-  /** When a throttle last sent. */
-  sent?: number;
-  /** When what a throttle last sent was said, where a quiet message was told as sent at the end of its time. */
-  quietly?: number;
-  /** What a node that waits last sent on. */
-  passed?: Passed;
-};
+/** The most that is gathered while an engine is behind: past it the oldest is dropped. */
+const MAX_HEARD = 100_000;
+const MINUTE = 60_000;
+/** How far back the minutes of a stop are lived through one by one. */
+const TICKS_BACK_MS = 2 * 24 * 60 * MINUTE;
+/** The longest a timer of the platform waits: a longer wait is set again when that is over. */
+const MAX_SCHEDULE_MS = 2 ** 31 - 1;
 
 const hhmm = (minute: number) => `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
 
@@ -285,67 +236,143 @@ export const readsOf = (automation: Automation): Reads => {
   };
 };
 
-/** Whether an event's type is one `pattern` names: its words, where `*` is any one word and `#` any number of them. */
-export const eventMatches = (pattern: string, type: string): boolean => {
-  const want = pattern.split('.');
-  const have = type.split('.');
-  const match = (i: number, j: number): boolean => {
-    if (i === want.length) return j === have.length;
-    if (want[i] === '#') return match(i + 1, j) || (j < have.length && match(i, j + 1));
-    return j < have.length && (want[i] === '*' || want[i] === have[j]) && match(i + 1, j + 1);
-  };
-  return match(0, 0);
-};
-
 /** A value of an event's data as text, as `with` names it. */
 const dataText = (value: unknown): string | undefined => value === undefined || value === null ? undefined : typeof value === 'object' ? JSON.stringify(value) : String(value);
 
-/** Whether two messages a node was told bring the same news (`giveWay`). */
-const sameNews = (a: Message, b: Message): boolean =>
-  a.from === b.from && a.said?.node === b.said?.node && (a.said ? same(a.said.value, b.said!.value) : a.topic === b.topic && a.read === b.read);
+/** The outputs `node` sends `value` on, unless it names one. */
+const outputsOf = (node: Node, value: Value): string[] => node.kind.boolean ? ['out', truthy(value) ? 'true' : 'false'] : ['out'];
+
+/** What `nodes` holds of the node `id`, which may be called what every object has. */
+const stateIn = (nodes: Kept['nodes'], id: string): Partial<NodeState> | undefined => Object.hasOwn(nodes, id) ? nodes[id] : undefined;
+
+/** The latest value a node has of the node `from` wired into it. */
+const inputOf = ({ inputs }: NodeState, from: string): Value | undefined => Object.hasOwn(inputs, from) ? inputs[from] : undefined;
+
+/** The nodes that answer from the latest value of each node wired in. */
+const JOINS = ['and', 'or', 'math', 'aggregate'];
+
+/** The nodes that pass on what they wait with. */
+const PASS_ON = ['delay', 'debounce', 'throttle'];
+
+/** The nodes `ids` of an automation, each after those of them that are wired into it. */
+const inOrder = (automation: Automation, ids: Set<string>): Node[] => {
+  const ordered = new Set<Node>();
+  const add = (id: string) => {
+    const node = automation.nodes.get(id);
+    if (!node || !ids.has(id) || ordered.has(node)) return;
+    for (const from of automation.senders.get(id) ?? []) add(from);
+    ordered.add(node);
+  };
+  for (const id of ids) add(id);
+  return [...ordered];
+};
+
+/**
+ * What an automation changed from `was` to `next` takes over. A node that is told the same as before keeps its
+ * state, its wait counted anew from when it began where only how long it waits was changed. Of the others,
+ * which start afresh, a timer keeps whether it was on, a throttle when it last sent, and one that passes on what
+ * it waited with that too. An action not begun is still done where its node does the same as before, and a control's
+ * always: the lamp it was to switch off is no less on.
+ */
+export const handedOver = (kept: Kept, was: Automation, next: Automation): Kept => {
+  const told = toldOtherwise(was, next);
+  const old = (id: string) => was.nodes.get(id)?.type === next.nodes.get(id)!.type ? stateIn(kept.nodes, id) : undefined;
+  // One that had yet to start afresh still has to.
+  for (const id of kept.afresh ?? []) if (next.nodes.has(id)) told.add(id);
+  const nodes = [...next.nodes.values()].flatMap((node): [string, Partial<NodeState>][] => {
+    const state = old(node.id);
+    if (!state) return [];
+    if (!told.has(node.id)) return [[node.id, state]];
+    return node.type === 'timer' ? [[node.id, { last: state.last, inputs: state.inputs }]] : node.type === 'throttle' ? [[node.id, { sent: state.sent }]] : [];
+  });
+  const timers = kept.timers.filter(({ node }) => next.nodes.has(node) && old(node) && (!told.has(node) || PASS_ON.includes(next.nodes.get(node)!.type))).map((timer) => {
+    const setting = WAIT_SETTINGS[next.nodes.get(timer.node)!.type]!;
+    const longer = (next.nodes.get(timer.node)!.config[setting] as number) - (was.nodes.get(timer.node)!.config[setting] as number);
+    return { ...timer, due: timer.due + longer };
+  });
+  const todo = kept.todo?.filter(({ node }) => {
+    const [before, after] = [was.nodes.get(node), next.nodes.get(node)];
+    return before && after?.type === before.type && (after.type === 'control' || settingsOf(after) === settingsOf(before));
+  });
+  return { ...kept, nodes: Object.fromEntries(nodes), timers, ...(todo ? { todo } : {}), afresh: [...told] };
+};
+
+/** What the state files of 0.6.3-dev.33 and older held, of it what is read. Those of 0.6.1 and older were the deadlines alone. */
+type KeptBefore = { deadlines?: DeadlineBefore[]; sent?: Record<string, Value>; throttled?: Record<string, number> };
+type DeadlineBefore = { node: string; due: number; value?: Value; topic?: string; at?: number; event?: boolean; quietly?: boolean };
+
+/**
+ * What the state file of `automation` holds. 0.6.3-dev.33 and older kept only parts of the state: of theirs, which timers
+ * were on, which held nodes had sent, and what a delay, debounce or throttle waited with. The rest starts afresh,
+ * and the timers wait their whole time once more.
+ */
+export const keptBefore = (file: Kept | KeptBefore | DeadlineBefore[], automation: Automation): Kept => {
+  if ('nodes' in file) return file;
+  const { deadlines = [], sent = {}, throttled = {} } = Array.isArray(file) ? { deadlines: file } : file;
+  const typeOf = (id: string) => automation.nodes.get(id)?.type ?? '';
+  const nodes: [string, Partial<NodeState>][] = [
+    ...deadlines.filter(({ node }) => typeOf(node) === 'timer').map(({ node }): [string, Partial<NodeState>] => [node, { last: true }]),
+    ...Object.entries(sent).map(([node, last]): [string, Partial<NodeState>] => [node, { last }]),
+    ...Object.entries(throttled).map(([node, at]): [string, Partial<NodeState>] => [node, { sent: at }]),
+  ];
+  const timers = deadlines.flatMap(({ node, due, value, topic = node, at = due, event, quietly }, order): Timer[] =>
+    PASS_ON.includes(typeOf(node)) && value !== undefined && !quietly ? [{ node, due, order, message: { value, topic, at, ...(event ? { event } : {}), hops: 0 } }] : []
+  );
+  return { nodes: Object.fromEntries(nodes), timers, readings: {}, pressed: {}, heard: [] };
+};
 
 /** Text with `${value}` and `${topic}` filled in from a message. */
 const filled = (template: string, value: Value, topic: string): string => template.replaceAll('${value}', valueText(value) ?? '').replaceAll('${topic}', topic);
 
+/**
+ * Whether a file's name matches a file node's Names, upper and lower case alike. A bracket in the
+ * pattern also stands for itself, so `Invoice [2024]*.pdf` takes `invoice [2024] a.pdf`.
+ */
+const nameMatches = (pattern: string, name: string): boolean => [pattern, pattern.replaceAll('[', '[[]')].some((each) => textMatches(each, name, { ignoreCase: true }));
+
 export class AutomationEngine {
   private readonly states = new Map<string, NodeState>();
-  /** The latest reading of each endpoint it reads or writes, `<device>/<endpoint>`. */
-  private readonly values = new Map<string, { value: Value; at: number }>();
-  /** How many timers were set. */
+  /** What it waits for, and how to call off the platform's timer for it: none while the engine is behind. */
+  private readonly timers = new Map<Timer, (() => void) | undefined>();
   private timersSet = 0;
-  private quiet = false;
+  private readings: Readings = {};
+  private pressed: Record<string, number> = {};
+  /** The latest readings when it started, which may be newer than those it hears of. */
+  private seeds: Seeds = {};
+  /** Told as an old message: no action runs. */
+  private hush = false;
+  /** While nodes start afresh: what one sends is only noted, for those after it to start from. */
+  private starting = false;
+  /** Whether it lives on `time`, and gathers what it is told, until it has caught up. */
+  private behind = false;
+  private time = 0;
+  /** When it was primed, in ms: what was due `maxLateMs` before that is too late to act on. */
+  private startedAt = 0;
+  private maxLateMs = Infinity;
+  /** What it has yet to live through, and from where in it. */
+  private heard: Heard[] = [];
+  private heardUntil = 0;
+  /** Whether it lives through that now, in the order it was said. */
+  private catchingUp = false;
   private stopped = false;
   private actions: Promise<void> = Promise.resolve();
+  /** The actions set off and not begun, the first first. */
+  private todo: Todo[] = [];
+  /** What each control was last set to, or is about to be, until it says so itself. */
+  private readonly ordered = new Map<string, string>();
+  /** The readings that nobody told it of, by endpoint, as the message that says so may yet come. */
+  private readonly foundOut = new Map<string, { value: Value; at: number }>();
   private lastTick?: number;
   /** The files a file node will send once nothing more is written to them, by `<node>\n<path>`: how to call each off. */
   private readonly settling = new Map<string, () => void>();
-  /** While priming, the deadlines that timer and held nodes waited for in the run before, by node. */
-  private readonly kept = new Map<string, KeptWait>();
-  /** While priming, what each node had sent by the restart. */
-  private sentBefore?: Record<string, Value>;
-  /** While priming, each node that waits, is told the same as before and of which it is known what it had sent on: that, or nothing. */
-  private readonly resumed = new Map<string, Passed | undefined>();
-  /** While priming, what each node that waits was told, for `judge`. */
-  private told?: Map<string, Message[]>;
-  /** In a rehearsal (`endOtherwise`): what each timer it is about was told, and what a node is not told, since it is no news to it. */
-  private rehearsal?: { heard: Map<string, Message[]>; noNews(id: string, message: Message): boolean };
-  /** Until `caughtUp`, how to go on with what the messages handed on until then decide: a held node's kept wait that a later true reading left in doubt, what a throttle was primed with, a wait that priming began and that is over, what a wait passed on in a rehearsal. */
-  private readonly inDoubt: (() => void)[] = [];
-  /** Whether `caughtUp` was told. */
-  private heardAll = false;
-  /** How late a wait that ran out while nothing ran may be and still be carried out. */
-  private maxLateMs = 0;
-  /** When it was primed, in ms: a message said by then may have come while nothing ran. */
-  private primedAt?: number;
-  /** While `prime` takes up where things were. */
-  private priming = false;
-  /** The throttles that will tell the nodes after them what they were primed with (`throttleGoesOn`): how to call each off. */
-  private readonly untold = new Map<string, () => void>();
   /** The files that came empty, by `<node>\n<path>`, sent once they are written. */
   private readonly waiting = new Set<string>();
 
+  private readonly hasClock: boolean;
+
   constructor(readonly name: string, readonly automation: Automation, private readonly options: EngineOptions) {
-    for (const id of automation.nodes.keys()) this.states.set(id, { messages: 0, inputs: new Map(), byOutput: new Map(), timers: [] });
+    this.hasClock = [...automation.nodes.values()].some(({ type }) => type === 'clock' || type === 'between');
+    for (const id of automation.nodes.keys()) this.states.set(id, { messages: 0, inputs: {}, byOutput: {} });
   }
 
   /** What it reads and writes. */
@@ -354,339 +381,234 @@ export class AutomationEngine {
   }
 
   /**
-   * Start from what was true before: each endpoint's latest reading (a press is no state, and is
-   * not given), each device's coming or going. Quiet: no action runs.
-   *
-   * `deadlines` are those the run before a restart waited for, and are taken up: one due by now is
-   * carried out at once, logged as late, unless it is later than `maxLateMs`, when the automation
-   * starts afresh from its readings. A timer or held node goes by its readings where they came after
-   * the wait began: they set the wait again, or end it. An older one does not shorten a timer's wait.
-   * A sender in a timer's `otherwise` whose last word is true ends its wait however old that is: the
-   * wait began without it. A held one told true last goes on with its wait, which is not carried out
-   * before `caughtUp`: only the messages handed on after this tell whether it was false in between. A
-   * false before that true tells nothing, since an `and`, `or` or `aggregate` answers from part of its
-   * inputs until each has had its reading.
-   *
-   * `sent` is what the nodes had sent by then: a message from before now, handed on after this, is a
-   * change to a node when it differs from that. Without it, only what differs from the readings is. A
-   * held node that had sent true and is still told so does not wait again, nor does a node after one
-   * that ends priming with what it had sent (`judge`). The nodes in `anew` are not judged by it.
-   *
-   * `passed` is what each node that waits had sent on, told to the nodes after it in its turn among the
-   * readings. `throttled` is when the throttles last sent, which their time counts from.
+   * Start from what the engine before it kept, or from the latest readings when there is none. Given
+   * `options`, it gathers what it is told from then on until `caughtUp`.
    */
-  prime(
-    seeds: { values?: Map<string, { value: Value; at: number }>; online?: Map<string, boolean> },
-    { deadlines = [], sent, passed, throttled = {}, anew, maxLateMs = Infinity }: Partial<HandedOver> & { maxLateMs?: number } = {},
-  ): void {
-    this.priming = true;
+  prime(seeds: Seeds, options?: { kept?: Kept; maxLateMs?: number }): void {
+    const { kept, maxLateMs = Infinity } = options ?? {};
+    this.startedAt = this.options.now();
     this.maxLateMs = maxLateMs;
-    this.sentBefore = sent;
-    this.told = new Map();
-    for (const deadline of deadlines) {
-      const node = this.automation.nodes.get(deadline.node);
-      if (node?.type !== 'timer' && node?.type !== 'held') continue;
-      const { due, began = due - (node.config[WAIT_SETTINGS[node.type]!] as number), otherwise } = deadline;
-      this.kept.set(node.id, { due, began, otherwise });
-    }
-    const told: Told[] = [];
-    const lastSent = (id: string) => {
-      const waits = deadlines.find((deadline) => deadline.node === id);
-      const at = throttled[id] ??
-        (waits && this.automation.nodes.get(id)?.type === 'throttle' ? waits.due - (this.automation.nodes.get(id)!.config.for as number) : undefined);
-      // The clock may have been set back since.
-      return at === undefined ? undefined : Math.min(at, this.options.now());
-    };
-    for (const node of passed ? this.automation.nodes.values() : []) {
-      if (!WAIT_SETTINGS[node.type] || anew?.has(node.id)) continue;
-      const last = passed![node.id];
-      this.resumed.set(node.id, last);
-      if (last) told.push({ at: last.at, tell: (engine) => engine.send(node, { ...last, hops: 0, known: true }, last.value) });
-    }
-    for (const node of this.automation.nodes.values()) {
-      if (node.type === 'throttle' && !anew?.has(node.id)) this.state(node.id).sent = lastSent(node.id);
-    }
-    for (const [key, { value, at }] of seeds.values ?? []) {
-      const [device, endpoint] = key.split('/');
-      told.push({ at, tell: (engine) => engine.handleNow({ device, endpoint, value, at }) });
-    }
-    for (const [device, online] of seeds.online ?? []) {
-      const at = this.options.now();
-      told.push({ at: Infinity, tell: (engine) => engine.handleNow({ device, online, at }) });
-    }
-    told.push({ at: Infinity, tell: (engine) => engine.tickBetween(this.options.localTime(this.options.now())) });
-    // In the order they came, so that what a node was told last is what it goes by.
-    told.sort(byTime);
-    let throttles: { node: Node; message: Message }[] = [];
-    this.inQuiet(() => {
-      for (const { tell } of told) tell(this);
-      throttles = this.judge(new Set(deadlines.filter(({ node, due }) => this.resumed.has(node) || !this.tooLate(due)).map(({ node }) => node)), anew);
-    });
-    // One told something else has let the nodes after it know its readings, and still sends no sooner than it would have.
-    for (const id of anew ?? []) {
-      const last = lastSent(id);
-      if (last !== undefined) this.state(id).sent = Math.max(last, this.state(id).sent ?? last);
-    }
-    this.endOtherwise(told, deadlines, anew);
-    for (const deadline of deadlines) this.takeUp(deadline);
-    for (const { node, message } of throttles) this.throttleGoesOn(node, message);
-    this.kept.clear();
-    this.sentBefore = undefined;
-    // A window goes by the clock alone: one that opened or closed meanwhile is not caught up.
-    for (const node of sent ? this.automation.nodes.values() : []) {
-      if (node.type === 'between' || anew?.has(node.id)) continue;
-      const state = this.state(node.id);
-      // Told nothing, as when a press, a line or a delay that still waits feeds it, or still waiting
-      // to send: it is where it was.
-      if (state.last === undefined) state.last = sent![node.id];
-      state.before = { last: sent![node.id] };
-    }
-    this.primedAt = this.options.now();
-    this.priming = false;
-    this.inQuiet(() => {
-      // Too late to be carried out, and still what the node would have sent on by now.
-      for (const deadline of deadlines.filter(({ due }) => this.tooLate(due)).sort((a, b) => a.due - b.due)) {
-        const node = this.automation.nodes.get(deadline.node);
-        if (!node || !this.resumed.has(node.id) || node.type === 'timer' || node.type === 'held') continue;
-        if (node.type === 'throttle') Object.assign(this.state(node.id), { sent: deadline.due, quietly: deadline.at ?? 0 });
-        this.send(node, this.waitedWith(deadline), deadline.value ?? null);
-      }
-    });
-    this.resumed.clear();
+    this.behind = true;
+    // The clock may have been set back since.
+    this.time = Math.min(kept?.at ?? this.startedAt, this.startedAt);
+    this.seeds = seeds;
+    this.readings = { ...kept?.readings };
+    this.pressed = { ...kept?.pressed };
+    // Of an endpoint that is new to it, what was so by then.
+    for (const [key, seed] of seeds.values ?? []) if (!Object.hasOwn(this.readings, key) && seed.at <= this.time) this.readings[key] = seed;
+    this.heard = [...kept?.heard ?? []];
+    const afresh = new Set(kept?.at === undefined ? this.automation.nodes.keys() : kept.afresh ?? []);
+    for (const [id, state] of this.states) if (!afresh.has(id)) Object.assign(state, structuredClone(stateIn(kept!.nodes, id)));
+    // Without the time they were kept at, those that are too late are not lived through as such.
+    const timers = (kept?.timers ?? []).filter(({ due }) => kept!.at !== undefined || this.startedAt - due <= maxLateMs);
+    for (const timer of timers) if (!afresh.has(timer.node)) this.timers.set(timer, undefined);
+    this.timersSet = Math.max(0, ...timers.map(({ order }) => order + 1));
+    this.todo = (kept?.todo ?? []).filter(({ at }) => this.startedAt - at <= maxLateMs);
+    for (const { action } of this.todo) if (action.kind === 'control') this.ordered.set(action.endpoint, action.value);
+    this.lastTick = Math.min(kept?.ticked ?? this.time, this.time);
+    this.startAfresh(afresh, { nodes: kept?.nodes ?? {}, timers });
+    if (!options) this.caughtUp();
   }
 
   /**
-   * The end of priming, once every node has heard its readings: which of them begin a wait. Only the
-   * last thing a node that sends only changes said counts, since an `and`, `or` or `aggregate` answers
-   * from part of its inputs until each has had its reading; and it is news only when it is not what
-   * the node had sent before. What a node before it had sent on already is none. A node told no news is
-   * where it was: what it waited for is in the kept deadlines; `waiting` are the nodes these are of, those too
-   * late to be taken up aside when `resumed` does not say what the node had sent on.
-   * Where it is not kept when something was sent, it is told as of now: a wait after it goes by its kept
-   * deadline, which is never later than one from now.
-   *
-   * The answer is what the throttles that go on from what they had sent (`resumed`), and have no kept
-   * deadline, were told that is news and came since then.
+   * The nodes `ids` start from what those before them said last, each after those it hears: quietly,
+   * and a press or a time of day begins nothing. `kept` has what they had before.
    */
-  private judge(waiting: Set<string>, anew?: Set<string>): { node: Node; message: Message }[] {
-    const told = this.told!;
-    const latest = ({ said }: Message) => !said || this.state(said.node).said === said;
-    const news = (message: Message) => {
-      if (!message.said) return !message.known;
-      const before = this.sentBefore?.[message.said.node];
-      return latest(message) && (before === undefined || !same(message.said.value, before));
-    };
-    // What one node sends on may settle what a later one was told.
-    const judged = new Set<string>();
-    const known = { known: true, at: this.options.now() };
-    for (let again = this.sentBefore !== undefined; again;) {
-      again = false;
-      for (const [id, messages] of told) {
-        if (judged.has(id) || anew?.has(id)) continue;
-        const node = this.automation.nodes.get(id)!;
-        if (messages.some(news)) continue;
-        judged.add(id);
-        again = true;
-        if (node.type === 'timer') this.timerAsBefore(node, { ...messages.at(-1)!, ...known });
-        else if (!this.resumed.has(id)) {
-          // What it had sent on was not kept (`Kept`): the last it was told, unless it still waits to send that.
-          const last = messages.findLast(latest);
-          if (last && !waiting.has(id)) this.send(node, { ...last, ...known }, last.value);
+  private startAfresh(ids: Set<string>, { nodes, timers }: Pick<Kept, 'nodes' | 'timers'> = { nodes: {}, timers: [] }): void {
+    this.starting = true;
+    this.inHush(() => {
+      for (const node of inOrder(this.automation, ids)) {
+        const state = this.state(node.id);
+        const before = stateIn(nodes, node.id) ?? {};
+        if (node.type === 'device') {
+          const [device, endpoint] = (node.config.endpoint as string).split('/');
+          const reading = this.readings[node.config.endpoint as string];
+          if (reading) this.sendReading(node, { device, endpoint, ...reading });
+        } else if (node.type === 'online') {
+          const online = this.seeds.online?.get(node.config.device as string);
+          if (online !== undefined) this.sendChange(node, { value: online, topic: node.config.device as string, at: this.time, hops: 0 }, online);
+        } else if (node.type === 'clock' || node.type === 'between') this.tickNode(node, this.time);
+        else {
+          const told = this.toldBy(node);
+          for (const { from, message } of told) state.inputs[from] = message.value;
+          const last = told.at(-1)?.message;
+          if (node.type === 'throttle') state.sent = before.sent;
+          // One that was off is on only for a true it has not heard before.
+          const news = told.filter(({ from }) => ids.has(from) || !Object.hasOwn(before.inputs ?? {}, from));
+          if (node.type === 'timer' && typeof before.last === 'boolean' && (before.last || !truthy(news.at(-1)?.message.value))) {
+            this.sendChange(node, { topic: node.id, hops: 0, ...last, value: before.last, at: this.time }, before.last);
+            if (before.last && !truthy(last?.value)) this.wait(node, { topic: node.id, hops: 0, ...last, value: false, at: this.time });
+            continue;
+          }
+          if (node.type === 'held' && before.last === true && truthy(last?.value)) {
+            this.sendChange(node, last!, true);
+            continue;
+          }
+          for (const { message } of JOINS.includes(node.type) ? told.slice(-1) : told) {
+            // What a throttle was told before it last sent, it has sent, or left out.
+            if (node.type === 'throttle' && message.at <= (state.sent ?? -Infinity)) this.send(node, message, message.value);
+            else this.take(node, state, message);
+          }
+          const waited = timers.filter((timer) => timer.node === node.id).sort((a, b) => a.order - b.order);
+          const says = told.at(-1)?.message.value;
+          const waits = this.timersOf(node.id).length > 0;
+          const agrees = says === undefined || same(says, waited.at(-1)?.message.value);
+          for (const timer of waited) {
+            const happened = timer.message.event || timer.message.moment;
+            if (waits ? happened && node.type === 'delay' : happened || agrees) this.timers.set(timer, undefined);
+          }
         }
       }
-    }
-    this.told = undefined;
-    const throttles: { node: Node; message: Message }[] = [];
-    for (const [id, messages] of told) {
-      const node = this.automation.nodes.get(id)!;
-      if (node.type === 'throttle' && this.resumed.has(id)) {
-        const { sent = -Infinity } = this.state(id);
-        const message = messages.findLast((each) => news(each) && each.at > sent);
-        // Its kept deadline sends the last it had heard, and gives way to what the queue hands on.
-        if (message && !waiting.has(id)) throttles.push({ node, message });
-        continue;
-      }
-      if (node.type === 'timer') {
-        const kept = this.kept.get(id);
-        if (kept?.otherwise && this.oneSaysTrue(kept.otherwise, messages)) kept.over = true;
-        continue;
-      }
-      for (const message of messages) if (anew?.has(id) ? latest(message) : news(message)) this.receive(node, this.state(id), message);
-    }
-    return throttles;
-  }
-
-  /**
-   * Whether what one of `senders` said last is true, of the `messages` a node was told. An `and`, `or` or
-   * `aggregate` answers from part of its inputs until each has had its reading: only its latest counts.
-   */
-  private oneSaysTrue(senders: Set<string>, messages: Message[]): boolean {
-    const latest = ({ said }: Message) => !said || this.state(said.node).said === said;
-    return [...senders].some((from) => truthy(messages.findLast((message) => message.from === from && latest(message))?.value));
-  }
-
-  /** The nodes whose messages reach the node `id`, through others or not. */
-  private allBefore(id: string): Set<string> {
-    const before = new Set<string>();
-    const add = (to: string) => {
-      for (const from of this.automation.senders.get(to) ?? []) {
-        if (before.has(from)) continue;
-        before.add(from);
-        add(from);
-      }
-    };
-    add(id);
-    return before;
-  }
-
-  /**
-   * While priming: also end the kept wait of a timer when a sender in its `otherwise` says true to it by
-   * what a delay, debounce or throttle that is told something else has passed on by now. Priming does not
-   * send that, since the queue may hand it on yet. So the automation is rehearsed: another engine of it is
-   * told what `told` says as time goes by until now, and is stopped before any action starts. A timer that
-   * says true there waits for what it waits for there, if anything, and no shorter than it did.
-   *
-   * Not so where a node before the timer says something else here than there, as an `or` of a delay and a
-   * sensor may: it would take the next false for what it said last, and the timer would never hear it.
-   */
-  private endOtherwise(told: Told[], deadlines: HandedOver['deadlines'], anew?: Set<string>): void {
-    const passesLater = (id: string) => ['delay', 'debounce', 'throttle'].includes(this.automation.nodes.get(id)!.type);
-    const changed = [...this.kept].flatMap(([id, kept]) => {
-      if (!kept.otherwise || this.tooLate(kept.due)) return [];
-      const before = [...this.allBefore(id)].filter((each) => anew?.has(each));
-      return before.some(passesLater) ? [{ id, kept, otherwise: kept.otherwise, before }] : [];
     });
-    if (!changed.length) return;
-    const until = this.options.now();
-    let now = -Infinity;
-    const waits = new Set<{ due: number; fn: () => void }>();
-    const other = new AutomationEngine(this.name, this.automation, {
-      now: () => now,
-      schedule: (fn, ms) => {
-        const wait = { due: now + ms, fn };
-        waits.add(wait);
-        return () => waits.delete(wait);
-      },
-      localTime: this.options.localTime,
-      act: () => Promise.resolve(),
-    });
-    const heard = new Map(changed.map(({ id }): [string, Message[]] => [id, []]));
-    const saysAsBefore = (id: string) => {
-      const [said, before] = [this.state(id).said, this.sentBefore?.[id]];
-      return said !== undefined && before !== undefined && same(said.value, before);
-    };
-    // What a node that is told the same as before had sent on is told for it (`passed`).
-    other.rehearsal = {
-      heard,
-      noNews: (id, { said, at }) => this.resumed.has(id) && ((said !== undefined && saysAsBefore(said.node)) || at <= (this.state(id).sent ?? -Infinity)),
-    };
-    const goOnTo = (at: number) => {
-      for (;;) {
-        let next: { due: number; fn: () => void } | undefined;
-        for (const wait of waits) if (wait.due <= at && (!next || wait.due < next.due)) next = wait;
-        if (!next) break;
-        waits.delete(next);
-        now = next.due;
-        next.fn();
-      }
-      now = at;
-    };
-    // What the nodes that are told the same as before waited for goes on there, too.
-    const waited = deadlines.flatMap((deadline): Told[] => {
-      const node = this.automation.nodes.get(deadline.node);
-      if (!node || !this.resumed.has(node.id)) return [];
-      const { due, began = due - (node.config[WAIT_SETTINGS[node.type]!] as number) } = deadline;
-      const message = this.waitedWith(deadline);
-      const send = (engine: AutomationEngine) =>
-        node.type === 'timer' || node.type === 'held' ? engine.sendChange(node, message, node.type === 'held') : engine.sendOn(node, message);
-      const tell = (engine: AutomationEngine) => {
-        if (node.type !== 'delay') engine.cancelTimers(node);
-        engine.after(node, due, () => send(engine), message);
-      };
-      return [{ at: began, tell }];
-    });
-    const throttled = [...this.resumed.keys()].flatMap((id): Told[] => {
-      const { sent } = this.state(id);
-      return sent === undefined ? [] : [{ at: sent, tell: (engine) => engine.state(id).sent = sent }];
-    });
-    for (const { at, tell } of [...throttled, ...waited, ...told].sort(byTime)) {
-      goOnTo(Math.min(at, until));
-      tell(other);
-    }
-    goOnTo(until);
-    const contradicts = (id: string) => {
-      const [here, there] = [this.state(id).last, other.state(id).last];
-      return here !== undefined && there !== undefined && !same(here, there);
-    };
-    for (const { id, kept, otherwise, before } of changed) {
-      const { last, timers } = other.state(id);
-      // One that has gone off there by now has nothing against the wait it has here.
-      if (last !== true || !other.oneSaysTrue(otherwise, heard.get(id)!) || before.some(contradicts)) continue;
-      kept.over = true;
-      const node = this.automation.nodes.get(id)!;
-      this.cancelTimers(node);
-      for (const timer of timers) {
-        // A wait a press began, say, is not shortened.
-        const due = Math.max(timer.due, kept.due);
-        this.after(node, due, () => this.sendChange(node, this.waitedWith({ node: id, due }), false));
-      }
-      // For the next engine of it to know, unless the queue hands on something to send.
-      const passed = before.filter(passesLater).map((each) => ({ state: this.state(each), last: other.state(each).passed }));
-      this.inDoubt.push(() => {
-        for (const { state, last } of passed) state.passed ??= last;
-      });
-    }
-    other.stop();
+    this.starting = false;
   }
 
-  /**
-   * While priming: what a throttle was told since it last sent waits until its time is over. When it is
-   * over by now, the queue hands the same on, for the throttle to send at once. Where it does not, as
-   * when it had done so just before EiN was killed, the nodes after the throttle are told it quietly,
-   * once the queue is empty (`caughtUp`) and it is too late to act: it may have been acted on already.
-   */
-  private throttleGoesOn(node: Node, message: Message): void {
-    const state = this.state(node.id);
-    const { sent } = state;
-    const due = Math.max(message.at, (sent ?? -Infinity) + (node.config.for as number));
-    if (due > this.options.now()) return void this.after(node, due, () => this.sendOn(node, message), message);
-    const tell = () => {
-      this.untold.delete(node.id);
-      if (state.sent !== sent) return;
-      state.sent = due;
-      this.inQuiet(() => this.send(node, { ...message, at: due }, message.value));
-    };
-    if (this.tooLate(due)) this.inDoubt.push(tell);
-    else if (Number.isFinite(this.maxLateMs)) this.untold.set(node.id, this.options.schedule(tell, due + this.maxLateMs - this.options.now()));
+  /** What the nodes wired into `node` said last, the latest last, but for what only says that something happened. */
+  private toldBy(node: Node): { from: string; message: Message }[] {
+    return (this.automation.senders.get(node.id) ?? []).flatMap((from) => {
+      const { wires } = this.automation.nodes.get(from)!;
+      return Object.entries(this.state(from).byOutput)
+        .filter(([output, { event, moment }]) => wires[output]?.includes(node.id) && !event && !moment)
+        .map(([, message]) => ({ from, message }));
+    }).sort((a, b) => a.message.at - b.message.at);
   }
 
-  /** While priming: put a timer back where it was before the restart, waiting or not. */
-  private timerAsBefore(node: Node, message: Message): void {
-    const kept = this.kept.get(node.id);
-    const was = kept && this.tooLate(kept.due) ? false : this.sentBefore![node.id];
-    if (!kept && was === undefined) return;
-    this.cancelTimers(node);
-    if (kept) kept.over = false;
-    if (was !== undefined) this.sendChange(node, { ...message, at: this.resumed.get(node.id)?.at ?? message.at }, truthy(was));
-  }
-
-  /**
-   * Every message that came while nothing ran has been handed on: the held nodes whose wait a later
-   * true reading left in doubt (`prime`) go on with it, those a message ended aside, the throttles
-   * that were handed on nothing with what they were primed with, the waits that priming began and that
-   * are over are carried out, and what waits passed on in a rehearsal is kept (`endOtherwise`).
-   */
+  /** All that was said while nothing ran has been told: live through it, and go on from now. */
   caughtUp(): void {
+    AutomationEngine.catchUp([this]);
+  }
+
+  /**
+   * Bring engines that are behind to now together, whatever comes first of them all in its turn: one may
+   * tell another something over a link, or switch the same lamp.
+   */
+  static catchUp(engines: AutomationEngine[]): void {
+    const behind = engines.filter((engine) => engine.behind && !engine.stopped);
+    for (const engine of behind) engine.gather();
+    for (;;) {
+      let first: { engine: AutomationEngine; at: number; step: () => void } | undefined;
+      for (const engine of behind) {
+        const next = engine.next();
+        if (next && next.at < (first?.at ?? Infinity)) first = { engine, ...next };
+      }
+      if (!first) break;
+      first.engine.time = first.at;
+      first.step();
+    }
+    for (const engine of behind) engine.goLive();
+  }
+
+  /** Put what it was told in order, with what nobody told it: a reading or a coming or going that was lost as EiN was killed. */
+  private gather(): void {
+    const last = new Map<string, { value?: Value; at: number }>();
+    for (const item of this.heard) {
+      if (!('device' in item) || item.device.event) continue;
+      const { device: { device, endpoint, value, online, at } } = item;
+      const key = endpoint === undefined ? device : `${device}/${endpoint}`;
+      if (at >= (last.get(key)?.at ?? -Infinity)) last.set(key, { value: endpoint === undefined ? online : value, at });
+    }
+    for (const [key, { value, at }] of this.seeds.values ?? []) {
+      const known = last.get(key) ?? this.readings[key];
+      if (known && at <= known.at) continue;
+      const [device, endpoint] = key.split('/');
+      this.heard.push({ at, device: { device, endpoint, value, at } });
+      this.foundOut.set(key, { value, at });
+    }
+    for (const node of this.automation.nodes.values()) {
+      if (node.type !== 'online') continue;
+      const device = node.config.device as string;
+      const online = this.seeds.online?.get(device);
+      if (online === undefined || online === (last.get(device)?.value ?? this.state(node.id).last)) continue;
+      this.heard.push({ at: this.startedAt, device: { device, online, at: this.startedAt } });
+      last.set(device, { value: online, at: this.startedAt });
+    }
+    this.seeds = {};
+    this.catchingUp = true;
+    this.heard.sort((a, b) => a.at - b.at);
+    if (this.lastTick! < this.startedAt - TICKS_BACK_MS) this.lastTick = this.startedAt - TICKS_BACK_MS;
+  }
+
+  /** What comes next while it is behind, by now: a wait that is over, before something said at that moment, before the minute. */
+  private next(): { at: number; step: () => void } | undefined {
+    const timer = this.firstTimer();
+    const heard = this.heard[this.heardUntil];
+    const minute = this.hasClock ? (Math.floor(this.lastTick! / MINUTE) + 1) * MINUTE : Infinity;
+    const [first] = [
+      { at: timer?.due ?? Infinity, step: () => this.expire(timer!) },
+      { at: heard?.at ?? Infinity, step: () => this.tellOnce(this.heard[this.heardUntil++]) },
+      { at: minute, step: () => this.tickAll(minute) },
+    ].map(({ at, step }) => ({ at: Math.max(at, this.time), step })).sort((a, b) => a.at - b.at);
+    return first.at <= this.options.now() ? first : undefined;
+  }
+
+  private goLive(): void {
+    this.behind = false;
+    this.catchingUp = false;
+    // Said by a clock that is ahead of this one.
+    const ahead = this.heard.slice(this.heardUntil);
+    this.heard = [];
+    this.heardUntil = 0;
+    for (const timer of this.timers.keys()) this.arm(timer);
+    for (const _ of this.todo) this.doNext();
+    for (const item of ahead) this.tellOnce(item);
+  }
+
+  /** What it was told while behind, but for what it had heard already: a message is handed on again when EiN was killed before it was acknowledged. */
+  private tellOnce(item: Heard): void {
+    if ('device' in item && item.device.endpoint !== undefined) {
+      const { device, endpoint, value, event, at } = item.device;
+      const key = `${device}/${endpoint}`;
+      const known = this.readings[key];
+      if (event ? at <= (this.pressed[key] ?? -Infinity) : known && (at < known.at || (at === known.at && same(value ?? null, known.value)))) return;
+    }
+    // Said before the time it had come to: as old as it is, though it is heard now.
+    if (item.at < this.time && this.startedAt - item.at > this.maxLateMs) this.inHush(() => this.tell(item));
+    else this.tell(item);
+  }
+
+  /** Something said: gathered while it is behind, or heard once the waits that were over by then are. */
+  private hear(item: Heard): void {
     if (this.stopped) return;
-    this.heardAll = true;
-    for (const goOn of this.inDoubt.splice(0)) goOn();
+    if (!this.behind) {
+      if (this.knows(item)) return;
+      this.runOut(Math.min(item.at, this.options.now()));
+      return this.tell(item);
+    }
+    // While it catches up, what a link brings comes after what was said by then.
+    const place = this.catchingUp ? this.heard.findLastIndex(({ at }) => at <= item.at) + 1 : this.heard.length;
+    this.heard.splice(Math.max(place, this.heardUntil), 0, item);
+    if (!this.catchingUp && this.heard.length > MAX_HEARD) this.heard.shift();
+  }
+
+  /** Whether it is the message of a reading it found out by itself as it started. */
+  private knows(item: Heard): boolean {
+    if (!('device' in item) || item.device.event) return false;
+    const { device, endpoint, value, at } = item.device;
+    const key = `${device}/${endpoint}`;
+    const found = this.foundOut.get(key);
+    if (!found || at < found.at) return false;
+    this.foundOut.delete(key);
+    return at === found.at && same(value ?? null, found.value);
+  }
+
+  private tell(item: Heard): void {
+    if (item.quiet && !this.hush) return this.inHush(() => this.tell(item));
+    if ('device' in item) return this.tellDevice(item.device, item.quiet);
+    if ('fact' in item) return this.tellFact(item.fact);
+    for (const node of this.automation.nodes.values()) {
+      const said = { at: item.at, event: true, hops: 0 };
+      if ('button' in item && node.id === item.button && node.type === 'button') {
+        const value = (node.config.value as Value | undefined) ?? true;
+        this.send(node, { ...said, value, topic: 'button' }, value);
+      } else if ('file' in item && node.id === item.file && node.type === 'file') {
+        this.send(node, { ...said, value: item.path, topic: item.folder }, item.path);
+      } else if ('link' in item && node.type === 'link-in' && node.config.name === item.link) this.send(node, item.message, item.message.value);
+    }
   }
 
   /** A device's reading, press, or coming and going. */
   handle(event: DeviceEvent, options: { quiet?: boolean } = {}): void {
-    if (this.stopped) return;
-    if (options.quiet) this.inQuiet(() => this.handleNow(event));
-    else this.handleNow(event);
+    this.hear({ at: event.at, device: event, ...(options.quiet ? { quiet: true } : {}) });
   }
 
   /**
@@ -694,54 +616,68 @@ export class AutomationEngine {
    * with the data it asks for. Whether the owner may read the node is the service's to judge first.
    */
   handleEvent(event: FactEvent, options: { quiet?: boolean } = {}): void {
-    if (this.stopped) return;
-    const handle = () => {
-      for (const node of this.automation.nodes.values()) {
-        if (node.type !== 'event-in' || !eventMatches(node.config.event as string, event.type)) continue;
-        const under = node.config.under as string | undefined;
-        if (under && under !== '/' && event.subject !== under && !event.subject.startsWith(`${under}/`)) continue;
-        const wanted = Object.entries((node.config.with as Record<string, string> | undefined) ?? {});
-        const missing = wanted.find(([key, text]) => dataText(event.data?.[key]) !== text);
-        if (missing) {
-          if (!this.quiet) this.options.trace?.({ node: node.id, value: event.subject, skipped: `its ${missing[0]} is not ${missing[1]}` });
-          continue;
-        }
-        this.send(node, { value: event.subject, topic: event.type, at: event.at, event: true, hops: 0 }, event.subject);
+    this.hear({ at: event.at, fact: event, ...(options.quiet ? { quiet: true } : {}) });
+  }
+
+  private tellFact(event: FactEvent): void {
+    for (const node of this.automation.nodes.values()) {
+      if (node.type !== 'event-in' || !eventTypeMatches(node.config.event as string, event.type)) continue;
+      const under = node.config.under as string | undefined;
+      if (under && !pathIsUnder(under, event.subject)) continue;
+      const wanted = (node.config.with as Record<string, string> | undefined) ?? {};
+      const unmatched = unmatchedField(wanted, (key) => dataText(event.data?.[key]));
+      if (unmatched !== undefined) {
+        if (!this.quiet) this.options.trace?.({ node: node.id, value: event.subject, skipped: `its ${unmatched} is not ${wanted[unmatched]}` });
+        continue;
       }
-    };
-    if (options.quiet) this.inQuiet(handle);
-    else handle();
+      this.send(node, { value: event.subject, topic: event.type, at: event.at, event: true, hops: 0 }, event.subject);
+    }
   }
 
   /** What the clock says at `now`: called every few seconds. */
   tick(now: number): void {
-    if (this.stopped) return;
+    if (this.stopped || this.behind) return;
+    this.runOut(now);
+    this.tickAll(now);
+  }
+
+  private tickAll(now: number): void {
     const before = this.lastTick;
     this.lastTick = now;
-    const local = this.options.localTime(now);
-    const earlier = before === undefined ? undefined : this.options.localTime(before);
-    for (const node of this.automation.nodes.values()) {
-      if (node.type !== 'clock') continue;
-      const state = this.state(node.id);
-      const every = node.config.every as number | undefined;
-      if (every !== undefined) {
-        const slot = Math.floor(now / every);
-        const was = state.slot;
-        state.slot = slot;
-        if (was === undefined || slot === was) continue;
-      } else {
-        const { minute: at, comes } = this.timeToday(node, 'at', now, local);
-        const days = node.config.days as number[] | undefined;
-        if (!comes || !earlier || state.day === local.day || local.minute < at) continue;
-        // Passed since the last tick: earlier today before it, or yesterday.
-        if (earlier.day === local.day && earlier.minute >= at) continue;
-        state.day = local.day;
-        if (days && !days.includes(local.weekday)) continue;
-      }
-      this.options.log?.({ node: node.id, kind: 'clock', value: hhmm(local.minute) });
-      this.send(node, { value: hhmm(local.minute), topic: 'clock', at: now, hops: 0 }, hhmm(local.minute));
+    for (const type of ['clock', 'between']) {
+      for (const node of this.automation.nodes.values()) if (node.type === type) this.tickNode(node, now, before);
     }
-    this.tickBetween(local);
+  }
+
+  /** What a clock or between says at `now`, `before` being when the clock was last looked at. */
+  private tickNode(node: Node, now: number, before?: number): void {
+    const local = this.options.localTime(now);
+    const state = this.state(node.id);
+    if (node.type === 'between') {
+      const from = this.timeToday(node, 'from', now, local).minute;
+      const until = this.timeToday(node, 'until', now, local).minute;
+      const inside = inWindow(local, from, until, node.config.days as number[] | undefined);
+      return this.sendChange(node, { value: inside, topic: 'clock', at: now, hops: 0 }, inside);
+    }
+    const every = node.config.every as number | undefined;
+    if (every !== undefined) {
+      const slot = Math.floor(now / every);
+      const was = state.slot;
+      state.slot = slot;
+      if (was === undefined || slot === was) return;
+    } else {
+      if (before === undefined) return;
+      const earlier = this.options.localTime(before);
+      const { minute: at, comes } = this.timeToday(node, 'at', now, local);
+      const days = node.config.days as number[] | undefined;
+      if (!comes || state.day === local.day || local.minute < at) return;
+      // Passed since the last tick: earlier today before it, or yesterday.
+      if (earlier.day === local.day && earlier.minute >= at) return;
+      state.day = local.day;
+      if (days && !days.includes(local.weekday)) return;
+    }
+    if (!this.quiet) this.options.log?.({ node: node.id, kind: 'clock', value: hhmm(local.minute) });
+    this.send(node, { value: hhmm(local.minute), topic: 'clock', at: now, moment: true, hops: 0 }, hhmm(local.minute));
   }
 
   /**
@@ -775,7 +711,7 @@ export class AutomationEngine {
         key,
         this.options.schedule(() => {
           this.settling.delete(key);
-          if (!this.stopped) this.send(node, { value: event.path, topic: event.folder, at: this.options.now(), event: true, hops: 0 }, event.path);
+          this.hear({ at: this.options.now(), file: node.id, path: event.path, folder: event.folder });
         }, FILE_SETTLE_MS),
       );
     }
@@ -783,31 +719,27 @@ export class AutomationEngine {
 
   /** A button node pressed. */
   press(id: string): void {
-    const node = this.automation.nodes.get(id);
-    if (!node || node.type !== 'button') throw new Error(`${this.name} has no button ${id}`);
-    const value = (node.config.value as Value | undefined) ?? true;
-    this.send(node, { value, topic: 'button', at: this.options.now(), event: true, hops: 0 }, value);
+    if (this.automation.nodes.get(id)?.type !== 'button') throw new Error(`${this.name} has no button ${id}`);
+    this.hear({ at: this.options.now(), button: id });
   }
 
-  /** A link out's message, sent from one of the same owner's automations. */
-  link(name: string, message: Message): void {
-    if (this.stopped || message.hops > MAX_HOPS) return;
-    for (const node of this.automation.nodes.values()) {
-      // The nodes and the start it goes by are of the automation it came from.
-      if (node.type === 'link-in' && node.config.name === name) this.send(node, { ...message, said: undefined, read: undefined }, message.value);
-    }
+  /** A link out's message, sent from one of the same owner's automations. One that is `quiet` is for an engine that is behind too. */
+  link(name: string, message: Message, quiet = false): void {
+    if (message.hops > MAX_HOPS || (quiet && !this.behind)) return;
+    this.hear({ at: message.at, link: name, message });
   }
 
   /** What each node last did. */
   status(): Record<string, AutomationNodeStatus> {
     const iso = (ms?: number) => ms === undefined ? undefined : new Date(ms).toISOString();
     return Object.fromEntries([...this.states].map(([id, state]) => {
-      const due = state.timers.length ? Math.min(...state.timers.map((timer) => timer.due)) : undefined;
+      const dues = this.timersOf(id).map(({ due }) => due);
+      const outputs = Object.entries(state.byOutput);
       return [id, {
         ...(state.value !== undefined ? { value: state.value } : {}),
         ...(state.at !== undefined ? { at: iso(state.at) } : {}),
-        ...(state.byOutput.size ? { outputs: Object.fromEntries([...state.byOutput].map(([output, sent]) => [output, { value: sent.value, at: iso(sent.at)! }])) } : {}),
-        ...(due !== undefined ? { due: iso(due) } : {}),
+        ...(outputs.length ? { outputs: Object.fromEntries(outputs.map(([output, sent]) => [output, { value: sent.value, at: iso(sent.at)! }])) } : {}),
+        ...(dues.length ? { due: iso(Math.min(...dues)) } : {}),
         ...(state.problem ? { problem: state.problem } : {}),
         messages: state.messages,
       }];
@@ -819,107 +751,32 @@ export class AutomationEngine {
     return this.actions;
   }
 
-  /** The deadlines it waits for, to be kept over a restart, in the order they were set. */
-  pending(): Deadline[] {
-    const timers = [...this.states].flatMap(([node, state]) => state.timers.map((timer) => ({ node, timer })));
-    return timers.sort((a, b) => a.timer.order - b.timer.order).map(({ node, timer }) => (
-      {
-        node,
-        due: timer.due,
-        ...(timer.message ? { value: timer.message.value, topic: timer.message.topic, at: timer.message.at, ...(timer.message.event ? { event: true } : {}) } : {}),
-        ...(timer.primed && timer.message ? { primed: { from: timer.message.from, said: timer.message.said, read: timer.message.read } } : {}),
-      }
-    ));
-  }
-
-  /** What each node that sends only changes last sent, to be kept over a restart. */
-  sent(): Record<string, Value> {
-    return Object.fromEntries([...this.states].flatMap(([node, state]) => {
-      const { last } = state.before ?? state;
-      return last === undefined ? [] : [[node, last]];
-    }));
-  }
-
-  /** Everything to be kept over a restart. */
+  /** Everything the next engine of the automation goes on from. */
   keeps(): Kept {
-    const states = [...this.states];
-    return {
-      deadlines: this.pending(),
-      sent: this.sent(),
-      passed: Object.fromEntries(states.flatMap(([node, { passed }]) => passed ? [[node, passed]] : [])),
-      throttled: Object.fromEntries(states.flatMap(([node, { sent }]) => sent === undefined ? [] : [[node, sent]])),
-    };
+    return structuredClone({
+      at: this.now(),
+      ...(this.lastTick === undefined ? {} : { ticked: this.lastTick }),
+      nodes: Object.fromEntries(this.states),
+      timers: [...this.timers.keys()],
+      readings: this.readings,
+      pressed: this.pressed,
+      heard: this.heard,
+      todo: this.todo,
+    });
   }
 
-  /** What the engine of the automation once changed to `next` takes over (`handedOver`). */
-  handOver(next: Automation): HandedOver {
-    return handedOver(this.keeps(), this.automation, next, this.options.now());
+  /** What the engine of the automation once changed to `next` goes on from (`handedOver`). */
+  handOver(next: Automation): Kept {
+    return handedOver(this.keeps(), this.automation, next);
   }
 
-  /** What a kept deadline sends, as of when it is due. */
-  private waitedWith({ node, due, value = null, topic = node, event }: Deadline): Message {
-    return { value, topic, at: due, ...(event ? { event } : {}), hops: 0 };
-  }
-
-  /** Take up a deadline of the run before a restart, unless it is too late or its node's readings settled it. */
-  private takeUp(deadline: Deadline): void {
-    const node = this.automation.nodes.get(deadline.node);
-    if (!node || this.tooLate(deadline.due)) return;
-    const { timers } = this.state(node.id);
-    const message = this.waitedWith(deadline);
-    switch (node.type) {
-      case 'delay':
-      case 'debounce':
-      case 'throttle': {
-        // Set already by the reading that began it, or for a debounce or throttle, which wait once, by a later one.
-        const set = timers.find((timer) => node.type === 'delay' ? timer.due === deadline.due && timer.message?.value === message.value : timer.due >= deadline.due);
-        if (set) {
-          // Heard before the restart, so the queue does not hand it on.
-          if (set.due === deadline.due && !deadline.primed) set.primed = false;
-          return;
-        }
-        if (node.type !== 'delay') this.cancelTimers(node);
-        const waits = { ...message, at: deadline.at ?? 0, ...deadline.primed };
-        if (deadline.primed) this.waitPrimed(node, waits, deadline.due);
-        else this.afterOrLate(node, deadline.due, () => this.sendOn(node, message), waits);
-        break;
-      }
-      case 'timer':
-      case 'held':
-        if (this.kept.get(node.id)?.over) return;
-        // A timer set by a reading older than its kept wait: that began with a press, say, which is no reading.
-        if (node.type === 'timer' && timers.every((timer) => timer.due < deadline.due)) this.cancelTimers(node);
-        else if (timers.length) return;
-        this.afterOrLate(node, deadline.due, () => this.sendChange(node, message, node.type === 'held'));
-        break;
-    }
-  }
-
-  private tooLate(due: number): boolean {
-    return this.options.now() - due > this.maxLateMs;
-  }
-
-  /** `after`, for a deadline that may have passed while nothing ran: one that has says in the log that it is late. */
-  private afterOrLate(node: Node, due: number, fn: () => void, message?: Message): Timer {
-    const late = due < this.options.now();
-    return this.after(node, due, () => {
-      if (late) this.options.log?.({ node: node.id, kind: 'late', text: `due ${new Date(due).toISOString()}` });
-      fn();
-    }, message);
-  }
-
-  /** Stop: no timer fires and no action starts after this. */
+  /** Stop: no timer fires and no action starts after this. What it `keeps` stays what it was. */
   stop(): void {
     this.stopped = true;
     for (const cancel of this.settling.values()) cancel();
     this.settling.clear();
-    for (const cancel of this.untold.values()) cancel();
-    this.untold.clear();
     this.waiting.clear();
-    for (const state of this.states.values()) {
-      for (const timer of state.timers) timer.cancel();
-      state.timers = [];
-    }
+    for (const cancel of this.timers.values()) cancel?.();
   }
 
   /** Settles once the actions begun so far are done. */
@@ -931,13 +788,23 @@ export class AutomationEngine {
     } while (seen !== this.actions);
   }
 
-  private inQuiet(fn: () => void): void {
-    const was = this.quiet;
-    this.quiet = true;
+  /** The time it lives at, in ms. */
+  private now(): number {
+    return this.behind ? this.time : this.options.now();
+  }
+
+  /** Whether what is told now moves state alone: it is an old message, or of longer ago than may still be acted on. */
+  private get quiet(): boolean {
+    return this.hush || (this.behind && this.startedAt - this.time > this.maxLateMs);
+  }
+
+  private inHush(fn: () => void): void {
+    const was = this.hush;
+    this.hush = true;
     try {
       fn();
     } finally {
-      this.quiet = was;
+      this.hush = was;
     }
   }
 
@@ -945,41 +812,36 @@ export class AutomationEngine {
     return this.states.get(id)!;
   }
 
-  private handleNow(event: DeviceEvent): void {
-    // Not one of the very moment it was primed: a simulation is fed at that, and has no queue.
-    const read = this.priming || event.at < (this.primedAt ?? -Infinity) ? { read: event.at } : {};
+  private tellDevice(event: DeviceEvent, retained = false): void {
     if (event.endpoint === undefined) {
-      if (typeof event.online !== 'boolean') return;
+      const { online } = event;
+      if (typeof online !== 'boolean') return;
       for (const node of this.automation.nodes.values()) {
-        if (node.type === 'online' && node.config.device === event.device) {
-          this.sendChange(node, { value: event.online, topic: event.device, at: event.at, ...read, hops: 0 }, event.online);
-        }
+        if (node.type === 'online' && node.config.device === event.device) this.sendChange(node, { value: online, topic: event.device, at: event.at, hops: 0 }, online);
       }
       return;
     }
     if (event.value === undefined) return;
     const key = `${event.device}/${event.endpoint}`;
-    if (!event.event) this.values.set(key, { value: event.value, at: event.at });
-    for (const node of this.automation.nodes.values()) {
-      if (node.type !== 'device' || node.config.endpoint !== key) continue;
-      const only = node.config.is as Value | undefined;
-      if (only !== undefined && !same(event.value, only)) {
-        if (!this.quiet) this.options.trace?.({ node: node.id, value: event.value, skipped: `only ${JSON.stringify(only)} is passed on` });
-        continue;
-      }
-      this.send(node, { value: event.value, topic: key, at: event.at, ...read, ...(event.event ? { event: true } : {}), hops: 0 }, event.value);
+    if (event.event) this.pressed[key] = event.at;
+    else {
+      const known = this.readings[key];
+      // Said again, or older than what was said since.
+      if (retained && known && (event.at <= known.at || same(event.value, known.value))) return;
+      this.readings[key] = { value: event.value, at: event.at };
+      const yetToSet = this.todo.some(({ action }) => action.kind === 'control' && action.endpoint === key);
+      if (!yetToSet || same(event.value, this.ordered.get(key))) this.ordered.delete(key);
     }
+    for (const node of this.automation.nodes.values()) if (node.type === 'device' && node.config.endpoint === key) this.sendReading(node, event);
   }
 
-  private tickBetween(local: LocalTime): void {
-    for (const node of this.automation.nodes.values()) {
-      if (node.type !== 'between') continue;
-      const now = this.options.now();
-      const from = this.timeToday(node, 'from', now, local).minute;
-      const until = this.timeToday(node, 'until', now, local).minute;
-      const inside = inWindow(local, from, until, node.config.days as number[] | undefined);
-      this.sendChange(node, { value: inside, topic: 'clock', at: now, hops: 0 }, inside);
+  private sendReading(node: Node, { value, at, event }: DeviceEvent): void {
+    const only = node.config.is as Value | undefined;
+    if (only !== undefined && !same(value!, only)) {
+      if (!this.quiet) this.options.trace?.({ node: node.id, value: value!, skipped: `only ${JSON.stringify(only)} is passed on` });
+      return;
     }
+    this.send(node, { value: value!, topic: node.config.endpoint as string, at, ...(event ? { event: true } : {}), hops: 0 }, value!);
   }
 
   /** The minute of today a node's time setting falls on, a sun time's at the node's location. */
@@ -992,208 +854,116 @@ export class AutomationEngine {
     const state = this.state(node.id);
     state.value = value;
     state.at = message.at;
-    const next: Message = { ...message, value, hops: message.hops + 1, from: node.id };
+    const next: Message = { ...message, value, hops: message.hops + 1 };
     if (next.hops > MAX_HOPS) {
       state.problem = 'a message went round too many nodes and was dropped';
       return;
     }
-    if (WAIT_SETTINGS[node.type]) state.passed = { value, topic: message.topic, at: message.at, ...(message.event ? { event: true } : {}) };
-    const outputs = output !== undefined ? [output] : node.kind.boolean ? ['out', truthy(value) ? 'true' : 'false'] : ['out'];
+    const outputs = output !== undefined ? [output] : outputsOf(node, value);
     if (!this.quiet) this.options.trace?.({ node: node.id, value, outputs });
     for (const each of outputs) {
-      state.byOutput.set(each, { value, at: message.at });
+      delete state.byOutput[each];
+      state.byOutput[each] = next;
+      if (this.starting) continue;
       for (const target of node.wires[each] ?? []) this.deliver(target, node.id, next);
     }
-  }
-
-  /** Send on, now, what a delay, debounce or throttle has waited with. */
-  private sendOn(node: Node, message: Message): void {
-    const at = this.options.now();
-    if (node.type === 'throttle') Object.assign(this.state(node.id), { sent: at, quietly: undefined });
-    this.send(node, { ...message, at }, message.value);
   }
 
   /** Send a true or false only when it changed, unless the node's `every` is set. */
   private sendChange(node: Node, message: Message, value: boolean): void {
     const state = this.state(node.id);
-    this.fromBefore(state, message);
     if (state.last === value && !node.config.every) {
       if (!this.quiet) this.options.trace?.({ node: node.id, value, skipped: 'the same as it last sent' });
       return;
     }
     state.last = value;
-    this.send(node, this.saying(node, message, value), value);
+    this.send(node, message, value);
   }
 
-  /** `message` as what `node` says with it. A node whose `every` is set says nothing of its own. */
-  private saying(node: Node, message: Message, value: Value): Message {
-    if (node.config.every) return message;
-    const said = { node: node.id, value };
-    if (this.told || this.rehearsal) this.state(node.id).said = said;
-    return { ...message, said };
+  private timersOf(id: string): Timer[] {
+    return [...this.timers.keys()].filter(({ node }) => node === id);
   }
 
-  /** While priming: leave what a node that waits was told to `judge`. */
-  private leaveToJudge(node: Node, message: Message): void {
-    const messages = this.told!.get(node.id);
-    if (messages) messages.push(message);
-    else this.told!.set(node.id, [message]);
-  }
-
-  /** Call `fn` at `due`, kept as the node's timer meanwhile; at once, after this turn, when it is due by now. */
-  private after(node: Node, due: number, fn: () => void, message?: Message): Timer {
-    const state = this.state(node.id);
-    const timer: Timer = {
-      due,
-      order: this.timersSet++,
-      message,
-      cancel: this.options.schedule(() => {
-        state.timers = state.timers.filter((each) => each !== timer);
-        if (!this.stopped) fn();
-      }, Math.max(0, due - this.options.now())),
-    };
-    state.timers.push(timer);
-    return timer;
+  /** The wait that is over first. */
+  private firstTimer(): Timer | undefined {
+    let first: Timer | undefined;
+    for (const timer of this.timers.keys()) if (!first || timer.due < first.due || (timer.due === first.due && timer.order < first.order)) first = timer;
+    return first;
   }
 
   /**
-   * The first message a node hears once primed: one said before then came while nothing ran, or was
-   * heard already, and what the node had sent before the restart is what it may be a change from.
+   * Have `node` wait with `message` until `due`, by default for its time from when that was said. What a quiet message
+   * would have had it do by now it has done, quietly, as of then.
    */
-  private fromBefore(state: NodeState, message: Message): void {
-    if (!state.before || this.primedAt === undefined) return;
-    if (message.at <= this.primedAt) state.last = state.before.last;
-    state.before = undefined;
+  private wait(node: Node, message: Message, due = message.at + (node.config[WAIT_SETTINGS[node.type]!] as number)): void {
+    if (this.hush && due <= this.now()) return this.waited(node, message, due);
+    const timer: Timer = { node: node.id, due, order: this.timersSet++, message };
+    this.timers.set(timer, undefined);
+    if (!this.behind) this.arm(timer);
   }
 
-  /**
-   * Send a timer's or held node's `value` at `due`. Quiet and due by now, it is the state the node was
-   * already in, set without an action: priming must not switch off a lamp a person switched on long
-   * after the motion ended. A node that has yet to send it, since it still waited when the engine
-   * stopped or the wait began and ran out after that, does so now, unless it is too late.
-   */
-  private when(node: Node, message: Message, due: number, value: boolean): void {
-    const send = () => this.sendChange(node, { ...message, at: this.options.now() }, value);
-    if (!this.quiet || due > this.options.now()) return void this.afterOrLate(node, due, send);
-    const kept = this.kept.get(node.id);
-    // What it waited for may have begun after its latest reading: with a press, say.
-    const last = kept ? Math.max(due, kept.due) : due;
-    // While priming, a node's state is not yet what it sent: only a kept deadline tells.
-    const unsent = kept !== undefined || (this.primedAt !== undefined && this.state(node.id).last === !value);
-    if (unsent && !this.tooLate(last)) this.afterOrLate(node, last, send);
-    else this.sendChange(node, { ...message, at: last }, value);
+  private arm(timer: Timer): void {
+    const ms = Math.max(0, timer.due - this.options.now());
+    this.timers.set(
+      timer,
+      this.options.schedule(() => {
+        if (this.stopped || !this.timers.has(timer)) return;
+        if (ms > MAX_SCHEDULE_MS) this.arm(timer);
+        else this.runOut(timer.due);
+      }, Math.min(ms, MAX_SCHEDULE_MS)),
+    );
   }
 
-  /** Until `caughtUp`: a wait due at `due` that is gone on with then, unless what is handed on until then ends it. */
-  private leaveInDoubt(node: Node, due: number, goOn: () => void, message?: Message): Timer {
-    const state = this.state(node.id);
-    const timer: Timer = { due, order: this.timersSet++, message, cancel: () => {} };
-    state.timers.push(timer);
-    this.inDoubt.push(() => {
-      if (!state.timers.includes(timer)) return;
-      state.timers = state.timers.filter((each) => each !== timer);
-      goOn();
-    });
-    return timer;
-  }
-
-  /**
-   * A delay's or debounce's wait that priming begins. The queue may hand on what began it, for it to
-   * give way to (`giveWay`), so it is not carried out before `caughtUp`.
-   */
-  private waitPrimed(node: Node, message: Message, due: number): void {
-    const again = () => this.waitPrimed(node, message, due);
-    const timer: Timer = !this.heardAll && due <= this.options.now()
-      ? this.leaveInDoubt(node, due, again, message)
-      : this.afterOrLate(node, due, () => timer.primed && !this.heardAll ? again() : this.sendOn(node, message), message);
-    timer.primed = true;
-  }
-
-  /**
-   * Once primed: a delay's or debounce's waits that priming began give way to `message`, which came
-   * before then, when it brings the same news: what the same node that sends only changes said, whichever
-   * reading made it, since only the first that did is passed on; or else the same reading. The answer is
-   * whether one goes on in its stead: when `message`, due at `due`, is too old to act and the wait, kept
-   * over another restart and due then too, is not.
-   */
-  private giveWay(node: Node, message: Message, due: number): boolean {
-    if (this.priming || message.read === undefined) return false;
-    const state = this.state(node.id);
-    const begun = state.timers.filter(({ primed, message: began }) => primed && began && sameNews(began, message));
-    const instead = this.stale(due) ? begun.filter((timer) => timer.due === due) : [];
-    if (instead.length) {
-      // Heard now: what the queue hands on after this does not begin it again.
-      for (const timer of instead) timer.primed = false;
-      return true;
-    }
-    for (const timer of begun) timer.cancel();
-    state.timers = state.timers.filter((timer) => !begun.includes(timer));
-    return false;
-  }
-
-  /**
-   * While priming: a held node's kept wait, due at `due`, stands when the node is told true later,
-   * and nothing is sent before `caughtUp`: the node may have been told false in between.
-   */
-  private keptInDoubt(node: Node, message: Message, due: number): void {
-    const tooLate = this.tooLate(due);
-    this.leaveInDoubt(node, due, () => {
-      if (tooLate) this.inQuiet(() => this.sendChange(node, { ...message, at: due }, true));
-      else this.afterOrLate(node, due, () => this.sendChange(node, { ...message, at: this.options.now() }, true));
-    });
-  }
-
-  /** While priming: a reading that ends what a timer or held node waits for, when it came after that wait began. */
-  private endKept(node: Node, at: number): void {
-    const kept = this.kept.get(node.id);
-    if (kept && at > kept.began) kept.over = true;
+  private callOff(timer: Timer): void {
+    this.timers.get(timer)?.();
+    this.timers.delete(timer);
   }
 
   private cancelTimers(node: Node): void {
-    const state = this.state(node.id);
-    for (const timer of state.timers) timer.cancel();
-    state.timers = [];
+    for (const timer of this.timersOf(node.id)) this.callOff(timer);
   }
 
-  /** Whether a debounce or throttle waits with something said after a quiet message, which then is no news to it. */
-  private supersededBy(state: NodeState, message: Message): boolean {
-    return this.quiet && !this.told && state.timers.some((timer) => (timer.message?.at ?? 0) > message.at);
+  /** Carry out the waits that are over by `at`, the first first. */
+  private runOut(at: number): void {
+    for (let timer = this.firstTimer(); timer && timer.due <= at; timer = this.firstTimer()) this.expire(timer);
   }
 
-  /** Whether a delay or debounce that a quiet message sets would be due by now. */
-  private stale(due: number): boolean {
-    return this.quiet && due <= this.options.now();
+  private expire(timer: Timer): void {
+    this.callOff(timer);
+    if (this.behind && !this.quiet && timer.due < this.startedAt) {
+      this.options.log?.({ node: timer.node, kind: 'late', text: `due ${new Date(timer.due).toISOString()}` });
+    }
+    this.waited(this.automation.nodes.get(timer.node)!, timer.message, this.now());
   }
 
-  /**
-   * Once primed: tell the nodes after a delay or debounce, quietly, what it would have sent at `due`, unless
-   * it has sent something since: an old reading said again, as a broker's retained one, is no change. While
-   * priming nothing is told: what it had sent on is known, and what came meanwhile is handed on after it.
-   */
-  private sendStale(node: Node, message: Message, due: number): void {
-    if (this.primedAt === undefined || due <= (this.state(node.id).passed?.at ?? -Infinity)) return;
-    this.send(node, { ...message, at: due }, message.value);
+  /** What a node does once it has waited with `message`, as of `at`. */
+  private waited(node: Node, message: Message, at: number): void {
+    if (node.type === 'timer' || node.type === 'held') return this.sendChange(node, { ...message, at }, node.type === 'held');
+    if (node.type === 'throttle') this.state(node.id).sent = at;
+    this.send(node, { ...message, at }, message.value);
   }
 
   private deliver(id: string, from: string, message: Message): void {
     const node = this.automation.nodes.get(id);
     if (!node) return;
-    if (this.rehearsal?.noNews(id, message)) return;
-    this.rehearsal?.heard.get(id)?.push(message);
     const state = this.state(id);
     state.messages++;
-    state.inputs.set(from, message.value);
-    this.fromBefore(state, message);
+    state.inputs[from] = message.value;
+    this.take(node, state, message);
+  }
+
+  /** `receive`, with what goes wrong kept on the node. */
+  private take(node: Node, state: NodeState, message: Message): void {
     try {
       this.receive(node, state, message);
     } catch (error) {
       state.problem = error instanceof Error ? error.message : String(error);
-      if (!this.quiet) this.options.log?.({ node: id, kind: 'error', text: state.problem });
+      if (!this.quiet) this.options.log?.({ node: node.id, kind: 'error', text: state.problem });
     }
   }
 
   private wiredIn(node: Node, state: NodeState): Value[] {
-    return (this.automation.senders.get(node.id) ?? []).filter((id) => state.inputs.has(id)).map((id) => state.inputs.get(id)!);
+    return (this.automation.senders.get(node.id) ?? []).filter((id) => Object.hasOwn(state.inputs, id)).map((id) => state.inputs[id]);
   }
 
   private receive(node: Node, state: NodeState, message: Message): void {
@@ -1205,7 +975,7 @@ export class AutomationEngine {
       case 'and':
       case 'or': {
         const senders = this.automation.senders.get(node.id) ?? [];
-        const values = senders.map((id) => truthy(state.inputs.get(id)));
+        const values = senders.map((id) => truthy(inputOf(state, id)));
         return this.sendChange(node, message, node.type === 'and' ? values.every(Boolean) : values.some(Boolean));
       }
       case 'not':
@@ -1217,7 +987,7 @@ export class AutomationEngine {
       }
       case 'math': {
         const names: Record<string, Value | undefined> = { value, topic: message.topic };
-        for (const id of this.automation.senders.get(node.id) ?? []) names[nameOfSender(id)] = state.inputs.get(id);
+        for (const id of this.automation.senders.get(node.id) ?? []) names[nameOfSender(id)] = inputOf(state, id);
         try {
           const result = evaluate(config.expression as Expression, names);
           state.problem = undefined;
@@ -1234,92 +1004,41 @@ export class AutomationEngine {
         const result = aggregate(config.fn as Aggregate, this.wiredIn(node, state));
         if (result === undefined || (!config.every && state.last !== undefined && same(result, state.last))) return;
         state.last = result;
-        return this.send(node, this.saying(node, message, result), result);
+        return this.send(node, message, result);
       }
       case 'set': {
         const wanted = config.value as Value;
         const result = typeof wanted === 'string' && wanted.includes('${') ? filled(wanted, value, message.topic) : wanted;
         return this.send(node, message, result);
       }
-      case 'delay': {
-        if (this.told) return this.leaveToJudge(node, message);
-        const due = message.at + (config.for as number);
-        if (this.giveWay(node, message, due)) return;
-        if (this.stale(due)) return this.sendStale(node, message, due);
-        if (this.priming) return this.waitPrimed(node, message, due);
-        this.after(node, due, () => this.sendOn(node, message), message);
-        return;
-      }
-      case 'debounce': {
-        if (this.told) return this.leaveToJudge(node, message);
-        const due = message.at + (config.for as number);
-        if (this.giveWay(node, message, due)) return;
-        if (this.supersededBy(state, message)) return;
+      case 'delay':
+        return this.wait(node, message);
+      case 'debounce':
         this.cancelTimers(node);
-        if (this.stale(due)) return this.sendStale(node, message, due);
-        if (this.priming) return this.waitPrimed(node, message, due);
-        this.after(node, due, () => this.sendOn(node, message), message);
-        return;
-      }
+        return this.wait(node, message);
       case 'throttle': {
-        // What it is told as known does not begin its time.
-        if (this.told && (message.known || this.resumed.has(node.id))) return this.leaveToJudge(node, message);
-        const now = this.options.now();
+        const now = this.now();
         // Its time counts from when a quiet message came, too.
-        const at = this.quiet ? Math.min(message.at, now) : now;
+        const at = this.hush ? Math.min(message.at, now) : now;
         const due = state.sent === undefined ? at : state.sent + (config.for as number);
-        if (this.supersededBy(state, message)) return;
-        if (at >= due) {
-          state.sent = at;
-          state.quietly = undefined;
-          // An older value that is due by now, and has yet to be sent, gives way.
-          if (!this.quiet) this.cancelTimers(node);
-          return this.send(node, message, value);
-        }
-        if (this.quiet && (at <= state.sent! || due <= now)) {
-          // It came in a time that is over by now, and would have been sent at its end, unless what was sent was said later.
-          if (at > state.sent!) state.sent = due;
-          else if (at <= (state.quietly ?? Infinity)) return;
-          state.quietly = at;
-          return this.send(node, { ...message, at: state.sent! }, value);
-        }
-        if (this.told) return this.leaveToJudge(node, message);
+        // An older value that has yet to be sent gives way.
         this.cancelTimers(node);
-        this.after(node, due, () => this.sendOn(node, message), message);
-        return;
+        if (at < due) return this.wait(node, message, due);
+        state.sent = at;
+        return this.send(node, message, value);
       }
-      case 'timer': {
-        const offAfter = config['off-after'] as number;
-        if (this.told) this.leaveToJudge(node, message);
+      case 'timer':
         this.cancelTimers(node);
-        if (truthy(value)) {
-          this.endKept(node, message.at);
-          this.sendChange(node, message, true);
-        }
-        if (!truthy(value) || message.event) {
-          this.when(node, message, message.at + offAfter, false);
-        }
+        if (truthy(value)) this.sendChange(node, message, true);
+        if (!truthy(value) || message.event) this.wait(node, message);
         return;
-      }
-      case 'held': {
+      case 'held':
         if (!truthy(value)) {
           this.cancelTimers(node);
-          this.endKept(node, message.at);
           return this.sendChange(node, message, false);
         }
-        if (state.timers.length || state.last === true) return;
-        if (this.sentBefore?.[node.id] === true) {
-          // The nodes after it are told so as of when it was sent, unless they have been told otherwise.
-          if (state.last === undefined && this.resumed.get(node.id)?.value === true) state.last = true;
-          else this.sendChange(node, message, true);
-          return;
-        }
-        const due = message.at + (config.for as number);
-        const kept = this.kept.get(node.id);
-        if (kept && kept.due < due) this.keptInDoubt(node, message, kept.due);
-        else this.when(node, message, due, true);
+        if (state.last !== true && !this.timersOf(node.id).length) this.wait(node, message);
         return;
-      }
       case 'control':
         return this.control(node, state, message);
       case 'shell':
@@ -1327,20 +1046,13 @@ export class AutomationEngine {
         if (this.quiet) return;
         const env: Record<string, string> = { VALUE: valueText(value) ?? '', TOPIC: message.topic };
         for (const id of this.automation.senders.get(node.id) ?? []) {
-          if (state.inputs.has(id)) env[nameOfSender(id)] = valueText(state.inputs.get(id)!) ?? '';
+          if (Object.hasOwn(state.inputs, id)) env[nameOfSender(id)] = valueText(state.inputs[id]) ?? '';
         }
         const timeoutMs = (config.timeout as number | undefined) ?? SHELL_TIMEOUT_MS;
         const action: Action = node.type === 'script'
           ? { kind: 'script', script: config.script as string, env, timeoutMs }
           : { kind: 'shell', line: config.run as string, env, timeoutMs };
-        this.enqueue(node, action, (result) => {
-          const sent = { ...message, at: this.options.now() };
-          if (typeof result !== 'string') return this.send(node, sent, result ?? null);
-          const { sends, rest } = printedOutputs(result, (config.outputs as string[] | undefined) ?? []);
-          for (const [output, each] of sends) this.send(node, sent, each, output);
-          this.send(node, sent, rest);
-        });
-        return;
+        return this.enqueue(node, action, message);
       }
       case 'event-out': {
         if (this.quiet) return;
@@ -1348,11 +1060,11 @@ export class AutomationEngine {
         const subject = valueText(about);
         if (!subject?.startsWith('/')) throw new Error(`it would be about ${JSON.stringify(about)}, which is no path: an event is about a node, such as /home/anna/Photos`);
         const data = { value: valueText(value) ?? '', topic: message.topic, automation: this.name };
-        this.enqueue(node, { kind: 'event', type: config.event as string, subject, data }, () => this.send(node, { ...message, at: this.options.now() }, subject));
-        return;
+        return this.enqueue(node, { kind: 'event', type: config.event as string, subject, data }, message);
       }
       case 'link-out':
-        if (!this.quiet) this.options.link?.(config.name as string, message);
+        // An old message is for no one; what is too old to act on while this catches up is for those that do so too.
+        if (!this.hush) this.options.link?.(config.name as string, message, this.quiet);
         return;
       case 'debug':
         if (!this.quiet) this.options.log?.({ node: node.id, kind: 'debug', value, topic: message.topic });
@@ -1363,37 +1075,62 @@ export class AutomationEngine {
   }
 
   /**
-   * Write a control: the node's value, else the one that came. A value the control already has is
-   * not written again (a toggle always is); the message goes on either way.
+   * Write a control: the node's value, else the one that came. A value the control already has, with no
+   * other on its way to it, is not written again (a toggle always is); the message goes on either way.
    */
   private control(node: Node, state: NodeState, message: Message): void {
     const endpoint = node.config.endpoint as string;
     const wanted = (node.config.value as Value | undefined) ?? message.value;
     const text = valueText(wanted);
     if (text === undefined) return;
-    const current = this.values.get(endpoint);
-    if (text !== 'toggle' && current && same(current.value, text)) {
+    const current = this.readings[endpoint];
+    const ordered = this.ordered.get(endpoint);
+    if (text !== 'toggle' && current && same(current.value, text) && (ordered === undefined || same(ordered, text))) {
       state.problem = undefined;
       return this.send(node, message, wanted);
     }
     if (this.quiet) return;
-    this.enqueue(node, { kind: 'control', endpoint, value: text }, () => this.send(node, { ...message, at: this.options.now() }, wanted));
+    this.ordered.set(endpoint, text);
+    this.enqueue(node, { kind: 'control', endpoint, value: text }, message);
   }
 
-  /** Run an action after those begun before it, and go on with what it answered. */
-  private enqueue(node: Node, action: Action, then: (result: Value | void) => void): void {
-    const state = this.state(node.id);
+  /** Do an action after those set off before it. */
+  private enqueue(node: Node, action: Action, message: Message): void {
+    this.todo.push({ node: node.id, action, message, at: this.now() });
+    if (!this.behind) this.doNext();
+  }
+
+  /** Do the first of the actions that have yet to be, once those before it are done, and go on with what it answered. */
+  private doNext(): void {
     this.actions = this.actions.then(async () => {
-      if (this.stopped) return;
+      if (this.stopped || this.options.mayAct?.() === false) return;
+      const next = this.todo.shift();
+      if (!next) return;
+      const { node: id, action, message } = next;
+      const node = this.automation.nodes.get(id)!;
+      const state = this.state(id);
       try {
-        const result = await this.options.act(node.id, action);
+        const result = await this.options.act(id, action);
         state.problem = undefined;
-        this.options.log?.({ node: node.id, kind: 'action', text: actionText(action) });
-        if (!this.stopped) then(result);
+        this.options.log?.({ node: id, kind: 'action', text: actionText(action) });
+        if (!this.stopped) this.done(node, action, { ...message, at: this.options.now() }, result);
       } catch (error) {
+        if (action.kind === 'control' && !this.todo.some((each) => each.action.kind === 'control' && each.action.endpoint === action.endpoint)) {
+          this.ordered.delete(action.endpoint);
+        }
         state.problem = error instanceof Error ? error.message : String(error);
-        this.options.log?.({ node: node.id, kind: 'error', text: state.problem });
+        this.options.log?.({ node: id, kind: 'error', text: state.problem });
       }
     });
+  }
+
+  /** Send on what an action that is done answered. */
+  private done(node: Node, action: Action, message: Message, result: Value | void): void {
+    if (action.kind === 'control') return this.send(node, message, (node.config.value as Value | undefined) ?? message.value);
+    if (action.kind === 'event') return this.send(node, message, action.subject);
+    if (typeof result !== 'string') return this.send(node, message, result ?? null);
+    const { sends, rest } = printedOutputs(result, (node.config.outputs as string[] | undefined) ?? []);
+    for (const [output, each] of sends) this.send(node, message, each, output);
+    this.send(node, message, rest);
   }
 }

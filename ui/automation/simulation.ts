@@ -89,7 +89,6 @@ export class Simulation {
     for (const [key, seed] of values) this.values.set(key, seed.value);
     for (const [device, there] of online) this.online.set(device, there);
     this.engine.prime({ values, online });
-    this.engine.caughtUp();
     this.engine.tick(this.now);
     this.changed();
   }

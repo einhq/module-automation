@@ -1,9 +1,9 @@
 {
   "name": "automation",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Rules for core's devices: automations, nodes wired into a graph, act on whatever is under /dev when a reading, a press, a file coming into a folder or the clock says so, each as the person whose it is; and virtual devices, whose readings are worked out from other devices'",
   "license": "MIT",
-  "coreApi": "^0.16.39",
+  "coreApi": "^0.16.47",
   "exports": {
     "./api": "./lib/api.ts"
   },

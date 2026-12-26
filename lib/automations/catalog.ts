@@ -187,7 +187,7 @@ const kinds: KindSpec[] = [
     label: 'File',
     color: 'orange',
     about:
-      "Sends the path of each file that comes into **Folder**, made there or moved in, once it has been written in full and two seconds have passed with nothing more written to it; with **Changed files too**, also each time a file in it is written again. Only the files directly in the folder, and only those whose names match **Names** when it is set (`*` any text, `?` one character, upper or lower case alike). The automation's owner must be allowed to read the folder, and hears only of the files they may read. A file that comes while the automation is off, or the service stopped, is not sent later.",
+      "Sends the path of each file that comes into **Folder**, made there or moved in, once it has been written in full and two seconds have passed with nothing more written to it; with **Changed files too**, also each time a file in it is written again. Only the files directly in the folder, and only those whose names match **Names** when it is set (`*` any text, `?` one character, `[ab]` one of those or the brackets themselves, upper or lower case alike). The automation's owner must be allowed to read the folder, and hears only of the files they may read. A file that comes while the automation is off, or the service stopped, is not sent later.",
     icon: 'file-arrow-right',
     description: 'A file that comes into a folder',
     input: false,
@@ -204,7 +204,7 @@ const kinds: KindSpec[] = [
     label: 'Event in',
     color: 'red',
     about:
-      "Sends the path of the node an event of EiN is about, as each comes: a fact such as `media.metadata.extracted` (a photo's metadata was read), or a pipeline's run starting or ending (`pipeline.instance.completed`, `pipeline.instance.failed`). In **Event**, `*` stands for one word and `#` for any number of them: `pipeline.instance.*`, `media.#`. **Under** keeps those about a node in that folder, and **With** those whose data says so, such as `pipeline=place-upkeep`. Only events about a node the automation's owner may read come.",
+      "Sends the path of the node an event of EiN is about, as each comes: a fact such as `media.metadata.extracted` (a photo's metadata was read), or a pipeline's run starting or ending (`pipeline.instance.completed`, `pipeline.instance.failed`). In **Event**, `*` stands for one word and `#` for any number of them: `pipeline.instance.*`, `media.#`. **Under** keeps those about a node in that folder, and **With** those whose data says so, such as `pipeline=place-upkeep`, where the value may be a pattern: `pipeline=media-*`. Only events about a node the automation's owner may read come.",
     icon: 'bolt',
     description: 'An event of EiN about a node: a fact found, a pipeline run done',
     input: false,
@@ -212,7 +212,12 @@ const kinds: KindSpec[] = [
     settings: [
       { name: 'event', type: 'event', label: 'Event', required: true, help: 'pipeline.instance.completed; * for one word, # for any: media.#' },
       { name: 'under', type: 'folder', label: 'Under', help: 'Only events about a node in this folder: /home/anna/Photos' },
-      { name: 'with', type: 'text', label: 'With', help: 'Only events whose data says this: pipeline=place-upkeep, several separated by spaces' },
+      {
+        name: 'with',
+        type: 'text',
+        label: 'With',
+        help: 'Only events whose data says this: pipeline=place-upkeep, or pipeline=media-* with * for any text; several separated by spaces',
+      },
     ],
   },
   {

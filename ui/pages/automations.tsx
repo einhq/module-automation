@@ -12,7 +12,9 @@ import { AutomationEditor, type AutomationTab } from '../automation/Editor.tsx';
 export const handle = { fullBleed: true, title: 'Automations', pattern: 'mixed' };
 
 const stateOf = (each: AutomationSummary): { label: string; colour: string } =>
-  each.problems.length
+  each.running && each.problems.length
+    ? { label: 'running, as before its last change', colour: 'var(--mantine-color-yellow-6)' }
+    : each.problems.length
     ? { label: 'not running', colour: 'var(--mantine-color-red-6)' }
     : !each.enabled
     ? { label: 'off', colour: 'var(--mantine-color-gray-6)' }

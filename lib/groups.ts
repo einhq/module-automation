@@ -5,7 +5,7 @@
 
 import type { Command } from '@ein/client';
 
-/** The gid of the group `name`, or undefined when there is no such group. */
+/** The gid of the group `name`, or undefined when there is no such group or it could not be looked up. */
 export const gidOf = async (cmd: Command, name: string): Promise<number | undefined> => {
   const { code, stdout } = await cmd.execute(`JSON_OUTPUT=1 group-info ${name}`).catch(() => ({ code: 1, stdout: '' }));
   if (code !== 0) return undefined;

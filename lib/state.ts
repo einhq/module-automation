@@ -9,7 +9,7 @@
 import type { AutomationNodeStatus, AutomationProblem } from './api.ts';
 
 type EngineState = {
-  /** Each automation it read, by name: whether it runs it, and why not. */
+  /** Each automation it read or runs, by name: whether it runs it, and why not. */
   known(): Map<string, { running: boolean; problems: AutomationProblem[] }>;
   /** What each node of a running automation last did. */
   status(name: string): Record<string, AutomationNodeStatus> | undefined;

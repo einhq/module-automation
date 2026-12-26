@@ -21,7 +21,7 @@ const statusOf = (): AutomationStatus => {
     running: engine !== undefined,
     automations: known.filter(([, each]) => each.running).length,
     actions: engine?.actions ?? 0,
-    problems: known.filter(([, each]) => each.problems.length).map(([name, each]) => `${name}: ${each.problems[0].message}`),
+    problems: known.filter(([, each]) => each.problems.length && !each.running).map(([name, each]) => `${name}: ${each.problems[0].message}`),
   };
 };
 

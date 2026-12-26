@@ -22,7 +22,7 @@ import { type ControlSchema, type DeviceAttrs, DEVICES_GROUPNAME, type EndpointA
 import { type Access, ADMIN_ACCESS, type Command } from '@ein/client';
 import { DEV_PATH, devicePath } from '@ein/paths';
 import type { AutomationValue } from './api.ts';
-import { endpointState } from './automation-files.ts';
+import { endpointState, isNone } from './automation-files.ts';
 import type { DeviceEvent } from './automations/engine.ts';
 import { type Aggregate, aggregate, AGGREGATES } from './automations/values.ts';
 import { gidOf } from './groups.ts';
@@ -84,7 +84,29 @@ export const parseVirtualConfig = (config: Record<string, string> = {}): { readi
   return { readings, controls };
 };
 
+/** What a virtual device cannot be set up for, whenever it is tried. */
+class VirtualDeviceError extends Error {}
+
+/**
+ * Whether `error` says the device cannot be set up as it is: its config, a source, or what `/dev`
+ * holds. Any other, such as a database that did not answer, says nothing of it. `DeviceError` is
+ * core's, and known by its name alone here.
+ */
+const isRefusal = (error: unknown): boolean => error instanceof VirtualDeviceError || isNone(error) || (error instanceof Error && error.name === 'DeviceError');
+
+const why = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
 type VirtualDevice = { readings: Reading[]; controls: Control[] };
+
+const parsed = (config?: Record<string, string>): VirtualDevice => {
+  try {
+    return parseVirtualConfig(config);
+  } catch (error) {
+    throw new VirtualDeviceError(why(error));
+  }
+};
+
+const unreadable = (source: string): string => `the devices group may not read ${source}, or there is no such endpoint, so no reading of a virtual device reads it`;
 
 /**
  * Start the virtual driver: its devices set up, their readings worked out now and whenever a source
@@ -93,13 +115,22 @@ type VirtualDevice = { readings: Reading[]; controls: Control[] };
 export const startVirtualDevices = async (cmd: Command, log: (line: string) => Promise<void>) => {
   const { vfs, devices } = cmd.sys;
   if (!devices) throw new Error('devices are not running here');
-  const gid = await gidOf(cmd, DEVICES_GROUPNAME);
-  /** The devices group's rights, and no one's more. */
-  const group: Access = { uid: -1, gid: gid ?? -1, gids: gid === undefined ? [] : [gid] };
+  let group: Access | undefined;
+  /** The devices group's rights, and no one's more. Throws while the group cannot be looked up, which says nothing of what it may read. */
+  const groupAccess = async (): Promise<Access> => {
+    if (group) return group;
+    const gid = await gidOf(cmd, DEVICES_GROUPNAME);
+    if (gid === undefined) throw new Error(`the ${DEVICES_GROUPNAME} group could not be looked up`);
+    return group = { uid: -1, gid, gids: [gid] };
+  };
   const virtual = new Map<string, VirtualDevice>();
   const values = new Map<string, AutomationValue>();
   /** Each device's config as it was set up from, to know when `attrs -J config=…` changed it. */
   const configs = new Map<string, string>();
+  /** The devices whose last setup failed for a passing error, which is logged once. */
+  const untold = new Set<string>();
+  /** The setup under way of each device, or the last asked for: a config's change and the check each minute may ask at once. */
+  const settingUp = new Map<string, Promise<void>>();
 
   /** The virtual devices a device's readings read from, itself among them when it reads itself. */
   const readsFrom = (device: VirtualDevice) => new Set(device.readings.flatMap((reading) => reading.sources.map((source) => source.split('/')[0])));
@@ -124,26 +155,71 @@ export const startVirtualDevices = async (cmd: Command, log: (line: string) => P
     if (result !== undefined) await devices.append(ADMIN_ACCESS, name, reading.name, result);
   };
 
-  /** Set a device up from its config; one that cannot be is no longer worked out, and says why. */
-  const setup = async (name: string) => {
+  /** What to say of a source the devices group may not read, undefined when it may or that could not be told. */
+  const deniedSource = async (device: VirtualDevice): Promise<string | undefined> => {
+    for (const source of new Set(device.readings.flatMap((reading) => reading.sources))) {
+      const state = await groupAccess().then((access) => endpointState(vfs, access, source)).catch(() => undefined);
+      if (state && !state.readable) return unreadable(source);
+    }
+    return undefined;
+  };
+
+  /**
+   * Set a device up from its config. One that cannot be is no longer worked out, and says why. After a
+   * passing error one that was set up goes on as it was, unless the group has lost a source of it.
+   * Only through `setup`, which keeps two of a device apart.
+   */
+  const trySetup = async (name: string) => {
     try {
       await setupNow(name);
+      untold.delete(name);
     } catch (error) {
-      if (virtual.delete(name)) await devices.online(ADMIN_ACCESS, name, false).catch(() => {});
-      throw error;
+      const refusal = isRefusal(error);
+      const was = virtual.get(name);
+      const denied = !refusal && was ? await deniedSource(was) : undefined;
+      if (!refusal && !denied) throw error;
+      untold.delete(name);
+      virtual.delete(name);
+      // Each time, since the write may have failed the last.
+      await devices.online(ADMIN_ACCESS, name, false).catch(() => {});
+      throw denied ? new VirtualDeviceError(denied) : error;
+    }
+  };
+
+  /** Set a device up (`trySetup`) once the setups of it asked for before have ended. */
+  const setup = (name: string): Promise<void> => {
+    const done = (settingUp.get(name) ?? Promise.resolve()).then(() => trySetup(name));
+    const ended = done.catch(() => {}).finally(() => {
+      if (settingUp.get(name) === ended) settingUp.delete(name);
+    });
+    settingUp.set(name, ended);
+    return done;
+  };
+
+  /** Set a device up where no one waits for the answer: why it failed is logged. With `known`, a refusal has been said before. */
+  const setupLogged = async (name: string, known = false) => {
+    try {
+      await setup(name);
+    } catch (error) {
+      if (isRefusal(error)) {
+        if (!known) await log(`virtual device ${name}: ${why(error)}`);
+      } else if (!untold.has(name)) {
+        untold.add(name);
+        await log(`virtual device ${name}: could not be set up now, ${virtual.has(name) ? 'goes on as it was' : 'is tried again'}: ${why(error)}`);
+      }
     }
   };
 
   const setupNow = async (name: string) => {
     const node = await vfs.get<DeviceAttrs>(ADMIN_ACCESS, devicePath(name));
     configs.set(name, JSON.stringify(node.attrs.config ?? {}));
-    const device = parseVirtualConfig(node.attrs.config);
+    const device = parsed(node.attrs.config);
     const cycle = cycleThrough(name, device);
-    if (cycle) throw new Error(`its readings go round in a circle: ${cycle.join(' → ')}`);
+    if (cycle) throw new VirtualDeviceError(`its readings go round in a circle: ${cycle.join(' → ')}`);
     const units = new Map<string, string>();
     for (const source of new Set(device.readings.flatMap((reading) => reading.sources))) {
-      const state = await endpointState(vfs, group, source);
-      if (!state.readable) throw new Error(`the devices group may not read ${source}, or there is no such endpoint, so no reading of a virtual device reads it`);
+      const state = await endpointState(vfs, await groupAccess(), source);
+      if (!state.readable) throw new VirtualDeviceError(unreadable(source));
       if (state.value !== undefined) values.set(source, state.value);
       const [from, endpoint] = source.split('/');
       const unit = (await vfs.get<EndpointAttrs>(ADMIN_ACCESS, `${devicePath(from)}/${endpoint}`).catch(() => undefined))?.attrs.unit;
@@ -182,13 +258,14 @@ export const startVirtualDevices = async (cmd: Command, log: (line: string) => P
     },
     forget: (device) => {
       virtual.delete(device);
+      untold.delete(device);
       return Promise.resolve();
     },
   });
 
   for (const child of await vfs.children<DeviceAttrs>(ADMIN_ACCESS, DEV_PATH).catch(() => [])) {
     if (child.node.type === 'device' && child.node.attrs.driver === VIRTUAL_DRIVER) {
-      await setup(child.name).catch((error) => log(`virtual device ${child.name}: ${error instanceof Error ? error.message : error}`));
+      await setupLogged(child.name);
     }
   }
 
@@ -199,7 +276,7 @@ export const startVirtualDevices = async (cmd: Command, log: (line: string) => P
     const config = JSON.stringify(event.node.attrs.config ?? {});
     if (configs.get(name) === config) return;
     configs.set(name, config);
-    setup(name).catch((error) => log(`virtual device ${name}: ${error instanceof Error ? error.message : error}`));
+    void setupLogged(name);
   }, { pathPrefix: DEV_PATH, nodeTypes: ['device'] });
 
   return {
@@ -213,16 +290,15 @@ export const startVirtualDevices = async (cmd: Command, log: (line: string) => P
           if (!reading.sources.includes(key)) continue;
           if (!wanted) values.set(key, event.value);
           wanted = true;
-          await compute(name, reading).catch((error) => log(`virtual device ${name}: ${error instanceof Error ? error.message : error}`));
+          await compute(name, reading).catch((error) => log(`virtual device ${name}: ${why(error)}`));
         }
       }
     },
-    /** Set every virtual device up again: a source the devices group lost stops it, saying why. */
+    /** Set every virtual device up again: a source the devices group lost stops it, saying why, and a passing error does not. */
     recheck: async () => {
       for (const child of await vfs.children<DeviceAttrs>(ADMIN_ACCESS, DEV_PATH).catch(() => [])) {
         if (child.node.type !== 'device' || child.node.attrs.driver !== VIRTUAL_DRIVER) continue;
-        const was = virtual.has(child.name);
-        await setup(child.name).catch((error) => was ? log(`virtual device ${child.name}: ${error instanceof Error ? error.message : error}`) : undefined);
+        await setupLogged(child.name, !virtual.has(child.name) && !untold.has(child.name));
       }
     },
     stop: async () => {

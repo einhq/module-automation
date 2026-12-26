@@ -15,7 +15,7 @@
  */
 
 import type { DeviceAttrs, EndpointAttrs, FormerUser } from '@ein/api';
-import { type Access, ADMIN_ACCESS, type NodeProps, type NodeVFS, readFormerUsers, readTail, SYSTEM_TIME_ZONE, type UserAttrs, verifyAccess } from '@ein/client';
+import { type Access, ADMIN_ACCESS, NodeError, type NodeProps, type NodeVFS, readFormerUsers, readRange, SYSTEM_TIME_ZONE, type UserAttrs, verifyAccess } from '@ein/client';
 import { devicePath, USERS_PATH } from '@ein/paths';
 import { parse } from '@std/yaml';
 import type { AutomationProblem, AutomationSpec, AutomationValue } from './api.ts';
@@ -38,6 +38,25 @@ export type AutomationFile = {
   enabled: boolean;
   /** Why it is not run. */
   problems: AutomationProblem[];
+};
+
+/** The errors that say there is no such node, or none for whoever reads. */
+const NONE_CODES = ['NODE_NOT_FOUND', 'NODE_ACCESS_DENIED', 'NODE_SOFTLINK_LOOP'];
+
+/** Whether `error` says there is no such node, or none for whoever reads. */
+export const isNone = (error: unknown): boolean => error instanceof NodeError && NONE_CODES.includes(error.code);
+
+/**
+ * What `read` finds, undefined when there is no such node or none for whoever reads. Any other error
+ * is let through: it says nothing of the node, which may be read the next time.
+ */
+export const orNone = async <T>(read: Promise<T>): Promise<T | undefined> => {
+  try {
+    return await read;
+  } catch (error) {
+    if (isNone(error)) return undefined;
+    throw error;
+  }
 };
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -94,16 +113,17 @@ const othersMayChange = (props: NodeProps, owner: number): boolean => (props.uid
 
 /**
  * Why the automation `name` may not run its script `script` as its owner, `access`: there is none, the
- * owner may not reach, read and run it, or anyone else may change it or its folder.
+ * owner may not reach, read and run it, or anyone else may change it or its folder. Throws when that
+ * could not be read.
  */
 export const scriptProblem = async (vfs: NodeVFS, access: Access, name: string, script: string): Promise<string | undefined> => {
   const folder = scriptsPath(name);
   const [dir, node] = await Promise.all([
-    vfs.get(ADMIN_ACCESS, folder).catch(() => undefined),
-    vfs.get(ADMIN_ACCESS, `${folder}/${script}`).catch(() => undefined),
+    orNone(vfs.get(ADMIN_ACCESS, folder)),
+    orNone(vfs.get(ADMIN_ACCESS, `${folder}/${script}`)),
   ]);
   if (!dir || !node || node.type !== 'file') return `it has no script ${script}`;
-  const reached = await vfs.get(access, `${folder}/${script}`).catch(() => undefined);
+  const reached = await orNone(vfs.get(access, `${folder}/${script}`));
   if (!reached || !verifyAccess(access, node.props, 'r') || !verifyAccess(access, node.props, 'x')) {
     return `its owner may not run the script ${script}: chmod 755 it, its folder and the automation's file`;
   }
@@ -143,9 +163,9 @@ export const writeText = async (vfs: NodeVFS, access: Access, path: string, text
   return created;
 };
 
-/** The administrator's choices for modules' automations, by name: on or off, whatever the YAML says. */
+/** The administrator's choices for modules' automations, by name: on or off, whatever the YAML says. Throws when they could not be read. */
 export const moduleSwitches = async (vfs: NodeVFS): Promise<Record<string, boolean>> => {
-  const node = await vfs.get<{ enabled?: Record<string, boolean> }>(ADMIN_ACCESS, MODULE_AUTOMATIONS_DIR).catch(() => undefined);
+  const node = await orNone(vfs.get<{ enabled?: Record<string, boolean> }>(ADMIN_ACCESS, MODULE_AUTOMATIONS_DIR));
   return node?.attrs.enabled ?? {};
 };
 
@@ -197,17 +217,35 @@ const automationPaths = async (vfs: NodeVFS, access: Access): Promise<string[]> 
   return [...own.sort(), ...theirs.sort()].filter((path) => automationName(path) !== undefined);
 };
 
+/** Every automation `access` may read; one that could not be read is left out, as a module's is when whether it is on could not. */
 export const readAutomationFiles = async (vfs: NodeVFS, access: Access): Promise<AutomationFile[]> => {
-  const switches = await moduleSwitches(vfs);
+  const switches = await moduleSwitches(vfs).catch(() => undefined);
   const files: AutomationFile[] = [];
   for (const path of await automationPaths(vfs, access)) {
     try {
-      files.push(await readAutomationFile(vfs, access, path, switches));
+      if (switches || !automationName(path)?.includes('/')) files.push(await readAutomationFile(vfs, access, path, switches));
     } catch {
       // gone, or not readable, since it was listed
     }
   }
   return files;
+};
+
+/**
+ * Whether an automation `readAutomationFiles` did not find is gone. A module's is not while its link
+ * in `/etc/automations.d` is there and leads nowhere: `mod install` renames the module's old folder
+ * away before the new one takes its place. Nor is one it cannot be told of.
+ */
+export const automationGone = async (vfs: NodeVFS, name: string): Promise<boolean> => {
+  const path = automationPath(name);
+  const folder = path.slice(0, path.lastIndexOf('/'));
+  try {
+    // The folder before the file: one that is back since the automations were read has its files again.
+    if (!(await vfs.exists(ADMIN_ACCESS, folder))) return !(await vfs.exists(ADMIN_ACCESS, folder, { follow: false }));
+    return !(await vfs.exists(ADMIN_ACCESS, path)) || (await vfs.get(ADMIN_ACCESS, path)).type !== 'file';
+  } catch {
+    return false;
+  }
 };
 
 /** Accounts' names by their uids. */
@@ -216,20 +254,18 @@ export const accounts = (vfs: NodeVFS) => {
   let former: Promise<Map<number, FormerUser>> | undefined;
   const accountOf = async (uid: number): Promise<string | undefined> => {
     if (!names.has(uid)) {
-      for (const entry of await vfs.children<UserAttrs>(ADMIN_ACCESS, USERS_PATH).catch(() => [])) {
+      for (const entry of await vfs.children<UserAttrs>(ADMIN_ACCESS, USERS_PATH)) {
         if (entry.node.type === 'user' && typeof entry.node.attrs.uid === 'number') names.set(entry.node.attrs.uid, entry.name);
       }
     }
     return names.get(uid);
   };
   return {
-    /** The account of `uid`, by the name an access is looked up with; the number when there is none, whose name another account may have now. */
-    async nameOf(uid: number): Promise<string> {
-      return await accountOf(uid) ?? String(uid);
-    },
+    /** The account of `uid`, by the name an access is looked up with; undefined when there is none. Throws when the accounts could not be read. */
+    nameOf: accountOf,
     /** What `uid` is shown as: its account's name, a deleted one's too. */
     async shownAs(uid: number): Promise<string> {
-      return await accountOf(uid) ?? (await (former ??= readFormerUsers(vfs))).get(uid)?.username ?? String(uid);
+      return await accountOf(uid).catch(() => undefined) ?? (await (former ??= readFormerUsers(vfs))).get(uid)?.username ?? String(uid);
     },
     forget(): void {
       names.clear();
@@ -241,31 +277,32 @@ export const accounts = (vfs: NodeVFS) => {
 /** What an account finds at an endpoint: whether it may read and write it, whether it holds presses, and its latest reading. */
 type EndpointState = { readable: boolean; writable: boolean; events: boolean; value?: AutomationValue; at?: number };
 
+/** An endpoint as `access` finds it; throws when that could not be read. */
 export const endpointState = async (vfs: NodeVFS, access: Access, endpoint: string): Promise<EndpointState> => {
   const [device, name] = endpoint.split('/');
   const path = `${devicePath(device)}/${name}`;
-  const node = await vfs.get<EndpointAttrs>(access, path).catch(() => undefined);
+  const node = await orNone(vfs.get<EndpointAttrs>(access, path));
   if (!node || !verifyAccess(access, node.props, 'r')) {
     return { readable: false, writable: node ? verifyAccess(access, node.props, 'w') : false, events: false };
   }
   const state: EndpointState = { readable: true, writable: verifyAccess(access, node.props, 'w'), events: node.attrs.events === true };
   if (state.events) return state;
-  const [last] = await readTail<{ value?: AutomationValue }>(vfs, access, path, 1).catch(() => []);
+  const [last] = await readRange<{ value?: AutomationValue }>(vfs, access, path, { limit: 1 });
   const value = last?.value && typeof last.value === 'object' && 'value' in last.value ? last.value.value : undefined;
   return value === undefined ? state : { ...state, value, at: last.at };
 };
 
-/** Whether `access` may read the folder at `path` and pass through it, as a file node watching it needs. */
+/** Whether `access` may read the folder at `path` and pass through it, as a file node watching it needs. Throws when that could not be read. */
 export const folderReadable = async (vfs: NodeVFS, access: Access, path: string): Promise<boolean> => {
-  const node = await vfs.get(access, path).catch(() => undefined);
+  const node = await orNone(vfs.get(access, path));
   return node !== undefined && verifyAccess(access, node.props, 'r') && verifyAccess(access, node.props, 'x');
 };
 
-/** Whether each device is online, as far as its driver said, read as `access`. */
+/** Whether each device is online, as far as its driver said, read as `access`. Throws when that could not be read. */
 export const onlineOf = async (vfs: NodeVFS, access: Access, devices: string[]): Promise<Map<string, boolean>> => {
   const online = new Map<string, boolean>();
   for (const device of devices) {
-    const node = await vfs.get<DeviceAttrs>(access, devicePath(device)).catch(() => undefined);
+    const node = await orNone(vfs.get<DeviceAttrs>(access, devicePath(device)));
     if (node && typeof node.attrs.online === 'boolean') online.set(device, node.attrs.online);
   }
   return online;

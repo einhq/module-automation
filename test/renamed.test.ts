@@ -112,9 +112,13 @@ nodes:
       );
       await until(async () => (await summary('album')).running);
       assertEquals((await summary('album')).problems, []);
-      await bo.execString('echo hello > /shared/Two/files/a.txt');
-      await until(async () => (await admin.exec('[ -e /shared/seen.txt ]')).success);
-      assertStringIncludes(await admin.execString('cat /shared/seen.txt'), '/shared/Two/files/a.txt');
+      // The run that watches the old path runs until the new one starts, so a file may come before that.
+      let files = 0;
+      await until(async () => {
+        await bo.execString(`echo hello > /shared/Two/files/${++files}.txt`);
+        return (await admin.exec('[ -e /shared/seen.txt ]')).success;
+      });
+      assertStringIncludes(await admin.execString('cat /shared/seen.txt'), '/shared/Two/files/');
     });
 
     await t.step('moved-automation by hand says what still names the old path; a path that leads somewhere is left', async () => {

@@ -4,6 +4,7 @@
  */
 
 import { ADMIN_ACCESS, type Command, EVENTS_NODE_PATH, isAdmin, shq, verifyAccess } from '@ein/client';
+import { placeNodes } from '@ein/api';
 import { parse, stringify } from '@std/yaml';
 import type { AutomationCheck, AutomationDetail, AutomationNodeSpec, AutomationProblem, AutomationSpec, AutomationSummary, AutomationValue } from './api.ts';
 import {
@@ -25,7 +26,6 @@ import {
 import { AutomationEngine, readsOf } from './automations/engine.ts';
 import type { Example } from './automations/examples.ts';
 import { canonicalSpec } from './automations/graph.ts';
-import { placeNodes } from './automations/layout.ts';
 import { engineState } from './state.ts';
 
 /** The automation an argument names: `<name>`, `<module>/<name>`, or its file's path. */

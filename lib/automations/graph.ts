@@ -455,13 +455,16 @@ export const WAIT_SETTINGS: Record<string, string | undefined> = { timer: 'off-a
 const outputsTo = (automation: Automation, from: string, to: string): string[] =>
   Object.entries(automation.nodes.get(from)?.wires ?? {}).flatMap(([output, targets]) => targets.includes(to) ? [output] : []).sort();
 
+/** What a node is set to, as text to compare. */
+export const settingsOf = ({ config }: Node) => JSON.stringify(Object.entries(config).sort(([a], [b]) => a < b ? -1 : 1));
+
 /**
  * The nodes of `next` that are told something else than in `was`: new ones, those of another kind or
  * with other settings, those wired otherwise, and every node after one of these. The settings of a node
  * that waits (`WAIT_SETTINGS`) say how long, not what for, so they do not count.
  */
 export const toldOtherwise = (was: Automation, next: Automation): Set<string> => {
-  const settings = ({ type, config }: Node) => JSON.stringify(WAIT_SETTINGS[type] ? type : [type, Object.entries(config).sort(([a], [b]) => a < b ? -1 : 1)]);
+  const settings = (node: Node) => JSON.stringify(WAIT_SETTINGS[node.type] ? node.type : [node.type, settingsOf(node)]);
   const wiredFrom = (automation: Automation, id: string) =>
     JSON.stringify((automation.senders.get(id) ?? []).map((from) => [from, outputsTo(automation, from, id)]).sort(([a], [b]) => a < b ? -1 : 1));
   const told = new Set<string>();
@@ -476,10 +479,3 @@ export const toldOtherwise = (was: Automation, next: Automation): Set<string> =>
   }
   return told;
 };
-
-/**
- * The senders of the node `id` of `next` that tell it something else than in `was`: those `told`
- * something else themselves (`toldOtherwise`), and those wired to it otherwise.
- */
-export const sendersOtherwise = (was: Automation, next: Automation, told: Set<string>, id: string): Set<string> =>
-  new Set((next.senders.get(id) ?? []).filter((from) => told.has(from) || outputsTo(was, from, id).join() !== outputsTo(next, from, id).join()));

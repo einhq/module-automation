@@ -6,12 +6,9 @@
 import type { AutomationNodeSpec, AutomationNodeStatus } from '../../lib/api.ts';
 import { outputsOf } from './graph-edit.ts';
 
-export const NODE_WIDTH = 200;
-/** The band with the title (`CARD_BAND`), then room for what it does and what it last sent, and a margin. */
+/** The band with the title, then room for what it does and what it last sent, and a margin. */
 const NODE_MIN_HEIGHT = 88;
 const PORT_GAP = 20;
-/** Room round the nodes on the canvas, so the outermost can be dragged further out. */
-export const CANVAS_PAD = 240;
 
 export const nodeHeight = (node: AutomationNodeSpec): number => Math.max(NODE_MIN_HEIGHT, 24 + outputsOf(node).length * PORT_GAP);
 
@@ -24,13 +21,6 @@ export const outputY = (node: AutomationNodeSpec, output: string): number => {
 
 export const inputY = (node: AutomationNodeSpec): number => nodeHeight(node) / 2;
 
-/** The middle of `wirePath`'s curve: where a wire's label stands. */
-export const wireMiddle = (x1: number, y1: number, x2: number, y2: number): { x: number; y: number } => {
-  const dx = Math.max(40, Math.abs(x2 - x1) / 2);
-  // A cubic Bézier at t = ½: (P0 + 3·P1 + 3·P2 + P3) / 8.
-  return { x: (x1 + 3 * (x1 + dx) + 3 * (x2 - dx) + x2) / 8, y: (y1 + 3 * y1 + 3 * y2 + y2) / 8 };
-};
-
 /** How long a wire's label stays lit after a message went along it. */
 export const FRESH_MS = 3000;
 
@@ -38,12 +28,6 @@ export const FRESH_MS = 3000;
 export const wireValue = (value: unknown): string => {
   const text = typeof value === 'string' ? JSON.stringify(value) : value === null ? 'nothing' : String(value);
   return text.length > 24 ? `${text.slice(0, 23)}…` : text;
-};
-
-/** A wire from one port to another, leaving and arriving level. */
-export const wirePath = (x1: number, y1: number, x2: number, y2: number): string => {
-  const dx = Math.max(40, Math.abs(x2 - x1) / 2);
-  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
 };
 
 const text = (value: unknown): string => typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value) : '';
